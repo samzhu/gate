@@ -2,7 +2,7 @@
 
 ## 概述
 
-LLM Gateway 使用 Spring Boot 3.5 + GraalVM Native Image 編譯為原生執行檔，部署於 GCP Cloud Run。
+LLM Gateway 使用 [Spring Boot 4.2.1](UPGRADE_TO_SPRING_BOOT_4.md) 與 GraalVM Native Image 編譯為原生執行檔，部署於 GCP Cloud Run。
 本文件記錄 Native Image 編譯過程中遇到的問題及解決方案。
 
 ---
@@ -124,7 +124,6 @@ The CloudEvent data is an object containing the reference, and there's no way to
 ```java
 @RegisterReflectionForBinding({
     UsageEventData.class,
-    UsageEventData.Builder.class,
     // ...
 })
 ```
@@ -152,7 +151,6 @@ import io.github.samzhu.gate.model.UsageEventData;
 @RegisterReflectionForBinding({
     // CloudEvents payload
     UsageEventData.class,
-    UsageEventData.Builder.class,
     // SSE Stream parsing
     StreamEvent.class,
     StreamEvent.Message.class,

@@ -3,7 +3,7 @@
 ## 文件資訊
 - **版本**: 1.1.0
 - **建立日期**: 2025-11-26
-- **最後更新**: 2025-11-26
+- **最後更新**: 2026-12-25
 - **功能**: Token 用量追蹤與事件發佈
 
 ---
@@ -28,8 +28,71 @@
 | `StreamingProxyHandler.java` | ✅ 已實作 | 串流用量追蹤 |
 | `TokenExtractor.java` | ✅ 已實作 | SSE Token 提取 |
 | `SseParser.java` | ✅ 已實作 | SSE 事件解析 |
-| 非串流用量追蹤 | ❌ 待實作 | 需新增 |
-| Key Alias 配置 | ❌ 待實作 | 需重構配置結構 |
+| 非串流用量追蹤 | ✅ 已實作 | 從 JSON 回應擷取用量 |
+| Key Alias 配置 | ✅ 已實作 | 事件帶有本次輪替的金鑰別名 |
+| OpenAI Responses | ✅ 已實作 | 只在獨立 OpenAI key 設定時啟用 |
+| 多供應商用量 | ✅ 已實作 | 單一 `io.github.samzhu.gate.usage` 格式 |
+
+### JWT 身分與用量歸屬
+
+2026-12-23 以 Spring Boot 4.2.1、Spring Security 7.2.1 驗證。甲的串流尚未結束，乙的 JSON 回應先完成時，兩筆用量仍須記到各自的帳號。Gate 從 Spring Security 已驗證的 JWT 取得 `sub`。用量事件採 CloudEvents 二進位模式，`ce-subject` 在訊息標頭，`user_id` 在 JSON 本文。
+
+| 輸入 | 預期的身分來源與結果 |
+| --- | --- |
+| 甲的 SSE 請求，`sub="tenant-a\|001"` | 甲的事件在乙之後發布，兩個欄位都是甲的 ID |
+| 乙的 JSON 請求，`sub="tenant-b\|002"` | 兩個欄位都是乙的 ID，使用乙的上游請求識別碼和金鑰別名 |
+| `sub="000072"`，上游回傳 400 | 錯誤事件保留字串及前導零 |
+| JWT 的 `user_id`、`email`，HTTP 的 `X-User-Id` 或 `metadata.user_id` | 不得覆寫用量歸屬。原始請求本文會轉送，`Authorization` 和 `X-User-Id` 不會送往 Anthropic |
+| JWT 過期、尚未生效（`nbf` 在 10 分鐘後）、簽章不符或未帶憑證 | HTTP 401，沒有上游請求或用量事件 |
+
+**已知限制**　目前沒有另外要求 `sub` 必須是非空字串。實測通過用途與簽章驗證的 Access Token 省略 `sub` 或設為 `null` 時仍能呼叫上游，事件沒有 `ce-subject`，JSON 的 `user_id` 為 `null`。空字串與空白原樣保留，數字 123 會轉成字串 `"123"`。這些案例記錄目前行為。若要拒絕無法歸屬的請求，需先決定哪些既有用戶端可接受改為 401。
+
+#### OmniHubs 權杖相容性
+
+2026-12-23 決定代理入口只接受 Access Token。先前同一把金鑰簽發的 ID Token 可取得 200。現在 `POST /v1/messages` 與 `POST /v1/messages/count_tokens` 遇到 ID Token 或無法確認用途的權杖，都應回 401，不送上游、不發布事件。用量歸屬與 429 重試不變。
+
+1. 使用者透過 [gate-cli 登入](https://github.com/samzhu/gate-cli/blob/1c7cac434071f354d1520875cf09e25f62078d79/src/main/java/io/github/samzhu/gate/command/ConnectionCommands.java)。CLI 取出 `access_token`，在 [Claude Code 設定](https://github.com/samzhu/gate-cli/blob/1c7cac434071f354d1520875cf09e25f62078d79/src/main/java/io/github/samzhu/gate/model/ClaudeSettings.java) 寫入 `ANTHROPIC_BASE_URL` 與不含 Bearer 前綴的 `ANTHROPIC_AUTH_TOKEN`。
+2. Claude Code 呼叫 Gate，送出 `Authorization: Bearer <access_token>`。Gate 接受有 `exp` 且 JOSE 標頭 `typ` 為 `at+jwt` 或 `application/at+jwt` 的 JWT。若有 `token_use`，只允許 `access`。沿用 Spring Security 的簽章與時間驗證。
+3. Gate 使用自己的上游金鑰轉送請求，不傳送 Claude Code 的 Bearer 憑證。訊息用量事件的使用者取自該 Access Token 的 `sub`。
+
+採用 [RFC 9068 第 4 節](https://www.rfc-editor.org/rfc/rfc9068.html#section-4) 的用途標記。2026-12-04 的 OmniHubs 樣本均無 `typ`，兩個 Access Token 與一個 ID Token 都會回 401。`typ=JWT` 也不接受。發行者必須在簽發時標記用途，CLI 不得自行修改已簽章的權杖。登入要求的 `openid`、回應欄位 `token_type=Bearer` 和 JWT 的 `scope` 都不能代替用途標記。
+
+Gate 與 `gate-cli` 共用一個 OAuth client ID。部署時設定 `GATE_OAUTH_CLIENT_ID` 或 Spring Boot 的 `spring.security.oauth2.resourceserver.jwt.audiences`，只填該 ID。Gate 不需要 client secret。JWT 的 `aud` 必須等於該 ID 或為包含該 ID 的陣列。未設定、設定多個預期 ID，或權杖的受眾不符時，兩個代理端點回 401。此規則依 OmniHubs 以 client ID 作為 audience 的樣本制定，仍需在實際 Gate 環境確認核發結果。
+
+可另設定 `spring.security.oauth2.resourceserver.jwt.issuer-uri` 限定發行者。未設定時依現有 JWKS 信任來源驗簽。未指定必要 API scope，未實作 RFC 9068 的全部要求。請勿套用 CIW 的 client ID 或 Workspace 權限。
+
+`recordsCurrentSubjectConversion` 另以五種異常 `sub` 分別呼叫 JSON、SSE 與計數路徑。前兩者核對事件身分，計數請求核對零事件。這些異常輸入均為合成案例。
+
+#### 重跑方式
+
+[GatewayIntegrationTests](../src/test/java/io/github/samzhu/gate/GatewayIntegrationTests.java) 使用真正的 JWT 解碼器、本機模擬上游與測試訊息通道。[TestJwtIssuer](../src/test/java/io/github/samzhu/gate/TestJwtIssuer.java) 預設產生一次性金鑰，無須 Docker 或外部帳號。以下指令在儲存庫根目錄執行。
+
+```bash
+./gradlew test --tests '*GatewayIntegrationTests'
+```
+
+需要手動調整 JWT 欄位時，使用 [NAV Mock OAuth2 Server 8.1.0](https://github.com/navikt/mock-oauth2-server#request-mappings-via-json_config) 與獨立的 [compose.auth.yaml](../compose.auth.yaml)。測試服務只綁定本機 8090。呼叫者可自行指定身分，切勿將其金鑰加入正式環境。
+
+```bash
+docker compose -p gate-jwt-acceptance -f compose.auth.yaml up -d
+curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:8090/gate/jwks >/dev/null
+./gradlew test -PmockAuth=true --tests '*GatewayIntegrationTests' --rerun
+```
+
+使用 `-PmockAuth=true` 時，測試將模擬伺服器的公鑰加入暫時 JWKS，從 `/gate/token` 取得 `typ=JWT` 的權杖。即使該權杖帶有 `scope` 且簽章有效，兩個端點都必須回 401。成功案例由本機測試金鑰簽發 `at+jwt`。
+
+手動切換使用者只需替換下列 `subject` 的值。其他欄位可修改 Compose 的 `claims` 再執行一次 `up -d`。下例僅顯示測試欄位，解碼方便檢視，驗簽由上述 Gate 測試負責。
+
+```bash
+curl -fsS -u gate:local -d grant_type=client_credentials \
+  --data-urlencode 'subject=tenant-a|001' http://127.0.0.1:8090/gate/token |
+  python3 -c 'import base64,json,sys
+part = json.load(sys.stdin)["access_token"].split(".")[1]
+claims = json.loads(base64.urlsafe_b64decode(part + "=="))
+print({k: claims.get(k) for k in ("sub", "user_id", "email", "aud")})'
+
+docker compose -p gate-jwt-acceptance -f compose.auth.yaml down
+```
 
 ---
 
@@ -42,20 +105,22 @@
 ```json
 {
   "specversion": "1.0",
-  "id": "req_abc123def456",
-  "type": "io.github.samzhu.gate.usage.v1",
-  "source": "/gate/messages",
+  "id": "4c71578c899ae6249e5b70d07900fc93",
+  "type": "io.github.samzhu.gate.usage",
+  "source": "/gate/usage",
   "subject": "user-uuid-12345",
   "time": "2025-11-26T10:30:00.000Z",
   "datacontenttype": "application/json",
   "data": {
+    "user_id": "user-uuid-12345",
+    "event_time": "2025-11-26T10:30:00.000Z",
     "model": "claude-sonnet-4-5-20250929",
-    "message_id": "msg_016pGU1jGmczbq7p4JTfAqmn",
+    "provider": "anthropic",
+    "response_id": "msg_016pGU1jGmczbq7p4JTfAqmn",
     "input_tokens": 30,
     "output_tokens": 148,
     "cache_creation_tokens": 0,
     "cache_read_tokens": 0,
-    "total_tokens": 178,
     "latency_ms": 7257,
     "stream": true,
     "stop_reason": "end_turn",
@@ -73,9 +138,9 @@
 | 屬性 | 類型 | 說明 | 範例 |
 |------|------|------|------|
 | `specversion` | String | CloudEvents 規範版本 | `"1.0"` |
-| `id` | String | 事件唯一識別碼 (request ID) | `"req_abc123"` |
-| `type` | String | 事件類型 (reverse-DNS 格式) | `"io.github.samzhu.gate.usage.v1"` |
-| `source` | URI-reference | 事件來源 | `"/gate/messages"` |
+| `id` | String | 追蹤識別碼，缺少時使用 UUID | `"4c71578c899ae6249e5b70d07900fc93"` |
+| `type` | String | 事件類型 (reverse-DNS 格式) | `"io.github.samzhu.gate.usage"` |
+| `source` | URI-reference | 事件來源 | `"/gate/usage"` |
 
 #### 選用屬性 (Optional)
 
@@ -97,12 +162,14 @@
 
 | 欄位 | 類型 | 說明 | 來源 |
 |------|------|------|------|
+| `user_id` | String | 用量歸屬的使用者，可能為 null | 已驗證 JWT 的 `sub`，與 `ce-subject` 相同 |
+| `event_time` | Timestamp | 產生用量事件的時間 | 與 `ce-time` 表示同一時間點 |
 | `model` | String | 模型名稱 | SSE `message_start.message.model` |
-| `input_tokens` | int | 輸入 Token 數 | SSE `message_start.message.usage.input_tokens` |
-| `output_tokens` | int | 輸出 Token 數 | SSE `message_delta.usage.output_tokens` |
-| `cache_creation_tokens` | int | 快取建立 Token | SSE `message_start.message.usage.cache_creation_input_tokens` |
-| `cache_read_tokens` | int | 快取讀取 Token | SSE `message_start.message.usage.cache_read_input_tokens` |
-| `total_tokens` | int | 總 Token 數 | 計算值 |
+| `provider` | String | 上游供應商 | Gate 固定路由 |
+| `input_tokens` | Integer | 包含快取的共用輸入量，未知時省略 | Anthropic 三種輸入明細總和或 OpenAI `usage.input_tokens` |
+| `output_tokens` | Integer | 包含推理的共用輸出量，未知時省略 | 上游 usage |
+| `cache_creation_tokens` | Integer | 快取建立明細 | Anthropic `cache_creation_input_tokens` |
+| `cache_read_tokens` | Integer | 快取讀取明細 | Anthropic 或 OpenAI usage |
 | `latency_ms` | long | 回應延遲 (毫秒) | Gateway 計算 |
 | `stream` | boolean | 是否為串流請求 | Request body |
 | `status` | String | 請求狀態 | `"success"` / `"error"` |
@@ -111,7 +178,10 @@
 
 | 欄位 | 類型 | 說明 | 來源 | 可行性 |
 |------|------|------|------|--------|
-| `message_id` | String | Anthropic 回應 ID | SSE `message_start.message.id` | ✅ 確定 |
+| `response_id` | String | 上游回應 ID | Anthropic message ID 或 OpenAI response ID |
+| `request_id` | String | 上游 request ID | 供應商回應標頭 |
+| `reasoning_tokens` | Integer | 推理用量明細 | OpenAI `output_tokens_details.reasoning_tokens` |
+| `raw_usage` | Object | 原樣保留有限範圍的 usage 節點 | 只擷取供應商 usage，不含對話或憑證 |
 | `stop_reason` | String | 結束原因 | SSE `message_delta.delta.stop_reason` | ✅ 確定 |
 | `key_alias` | String | API Key 別名 | Gateway 配置 | ✅ 確定 |
 | `error_type` | String | 錯誤類型 | SSE `error.error.type` | ✅ 確定 |
@@ -130,33 +200,52 @@
 | `pause_turn` | 暫停 (extended thinking) |
 | `refusal` | 拒絕回應 |
 
-### 2.4 增強版 Data Payload 結構
+### 2.4 共用用量事件資料
 
-```java
-public record UsageEventData(
-    // === 核心用量 ===
-    String model,
-    @JsonProperty("input_tokens") int inputTokens,
-    @JsonProperty("output_tokens") int outputTokens,
-    @JsonProperty("cache_creation_tokens") int cacheCreationTokens,
-    @JsonProperty("cache_read_tokens") int cacheReadTokens,
-    @JsonProperty("total_tokens") int totalTokens,
+Gate 以 `UsageEventData` record 發布單一格式。`Integer` 用量欄位允許 null，Jackson 會省略 null 欄位。實際定義見 [`UsageEventData.java`](../src/main/java/io/github/samzhu/gate/model/UsageEventData.java)。`raw_usage` 經過 `UsageDataSanitizer` 過濾，只留下數字、巢狀數字及官方分類欄位。
 
-    // === 請求資訊 ===
-    @JsonProperty("message_id") String messageId,        // Anthropic msg_xxx
-    @JsonProperty("latency_ms") long latencyMs,
-    boolean stream,
-    @JsonProperty("stop_reason") String stopReason,      // end_turn, max_tokens, etc.
+### 跨供應商用量事件提案
 
-    // === 狀態追蹤 ===
-    String status,                                        // success, error
-    @JsonProperty("error_type") String errorType,        // 錯誤類型 (可為 null)
+2026-12-25 查核 Anthropic Messages 與 OpenAI Responses。Gate 現在只發布 `io.github.samzhu.gate.usage`，沿用 `usageEvent-out-0` 與 `llm-gateway-usage`。歷史事件不刪除、不回填。
 
-    // === 運維資訊 ===
-    @JsonProperty("key_alias") String keyAlias,          // API Key 別名 (primary, secondary)
-    @JsonProperty("trace_id") String traceId             // OTel Trace ID
-) {}
+一次 Codex 操作可能先呼叫工具，再送回結果。每個上游回應各記一筆事件，同一串流只記一筆。共用欄位讓 Ledger 不用解析供應商 JSON 就能按使用者、供應商與模型統計。
+
+```json
+{
+  "provider": "openai",
+  "input_tokens": 15000,
+  "output_tokens": 800,
+  "raw_usage": {
+    "input_tokens": 15000,
+    "input_tokens_details": { "cached_tokens": 12000 },
+    "output_tokens": 800,
+    "output_tokens_details": { "reasoning_tokens": 300 },
+    "total_tokens": 15800
+  }
+}
 ```
+
+#### 官方計數方式與 Gate 對應
+
+| 來源 | 共用 `input_tokens`（含快取） | 共用 `output_tokens` | `raw_usage` |
+| --- | --- | --- | --- |
+| [OpenAI Responses](https://developers.openai.com/api/docs/guides/prompt-caching) | 直接取 input_tokens，內含 cached_tokens | 直接取 output_tokens，內含[推理用量](https://developers.openai.com/api/docs/guides/reasoning) | 非串流取 usage，串流取終止事件的 response.usage |
+| [Anthropic Messages](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) | input_tokens + cache_creation_input_tokens + cache_read_input_tokens | 直接取 output_tokens | 非串流取 usage。[串流](https://platform.claude.com/docs/en/build-with-claude/streaming)分別保存 message_start.message.usage 與最後一筆有用量的 message_delta.usage，鍵名為 message_start、message_delta。累計值不可逐筆相加 |
+
+`data` 保留 `user_id`、`event_time`、`model`、`stream`、`status`、`latency_ms`、`trace_id`、`key_alias`、`error_type` 與 `stop_reason`。另含 `provider`、`response_id`、`request_id`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_creation_tokens`、`reasoning_tokens` 與 `raw_usage`。`provider` 由 Gate 的固定上游路由決定。Ledger 依供應商、模型與明細計價，不可把明細再加回共用總量。
+
+`raw_usage` 只保留供應商 usage 節點的原名、巢狀結構與型別。不得收錄整份請求、回應、工具內容、憑證或任意用戶端 metadata。缺少用量時省略 `raw_usage`。共用數字只有在計數完整且為非負整數時才輸出。明確回報的 0 保留為 0。斷線時保留已收到的用量片段並標記未完成。
+
+#### Ledger 相容性與驗收
+
+Ledger 維護者需讓目前消費端保存 `raw_usage`，並確認彙總不會重複加快取與推理明細。Gate 只提供合成事件供 Ledger 驗收。
+
+先讓 Ledger 支援 多供應商型別、儲存與彙總，驗證後再接入 Gate。舊消費端沒有依事件類型分流，驗證期間使用隔離通道，避免同一筆請求重複入帳。現階段只查閱程式，尚未實跑跨服務測試。
+
+- OpenAI 輸入 15,000、輸出 800、快取 12,000、推理 300 時，共用數字仍是 15,000 與 800，明細保留在 `raw_usage`。
+- Anthropic 未快取 2,000、建立 1,000、讀取 12,000 時，共用輸入是 15,000。串流輸出回報 200 後再回報 800 時只計 800。
+- 429 最終回應只記安全日誌，不發布事件。重試後成功只發布一筆成功事件。缺少 usage 不發布數字或 `raw_usage`。
+- 從 Gate HTTP 入口驗證串流與非串流、缺值、零值、斷線及敏感資訊遮蔽。比對 test binder 訊息與 Ledger 落庫後的 JSON。
 
 ---
 
@@ -299,9 +388,9 @@ public class ApiKeyRotationService {
 | `workspace` | CloudEvents `subject` | 用戶識別 (JWT sub) |
 | `usage_type` | `data.stream` | 串流/非串流 |
 | `context_window` | - | 不追蹤 (模型固定) |
-| `usage_input_tokens_no_cache` | `data.input_tokens - cache_read_tokens` | 可計算 |
-| `usage_input_tokens_cache_write_5m` | `data.cache_creation_tokens` | 快取建立 |
-| `usage_input_tokens_cache_write_1h` | - | 目前 Anthropic 無區分 |
+| `usage_input_tokens_no_cache` | `data.raw_usage.input_tokens` | 共用 `input_tokens` 包含快取 |
+| `usage_input_tokens_cache_write_5m` | `data.cache_creation_tokens` | Gate 保留供應商回報總量 |
+| `usage_input_tokens_cache_write_1h` | `data.raw_usage` | 保留供應商 TTL 明細（若有回報） |
 | `usage_input_tokens_cache_read` | `data.cache_read_tokens` | 快取讀取 |
 | `usage_output_tokens` | `data.output_tokens` | 輸出 Token |
 | `web_search_count` | - | 目前不支援 web search |
@@ -334,7 +423,7 @@ public class ApiKeyRotationService {
 
 **新增欄位**:
 ```java
-@JsonProperty("message_id") String messageId,
+@JsonProperty("response_id") String responseId,
 @JsonProperty("stop_reason") String stopReason,
 @JsonProperty("key_alias") String keyAlias,
 @JsonProperty("trace_id") String traceId,
@@ -496,10 +585,10 @@ String traceId = tracer.currentSpan().context().traceId();
 
 ### 7.2 成本計算公式
 
-下游服務可使用以下公式計算成本：
+`input_tokens` 已包含 Anthropic 快取用量，`cache_read_tokens` 與 `cache_creation_tokens` 是明細。成本計算時不要把明細加回共用輸入總量。
 
 ```
-cost = (input_tokens - cache_read_tokens) * input_price_per_token
+cost = input_tokens * input_price_per_token
      + cache_read_tokens * cache_read_price_per_token
      + cache_creation_tokens * cache_write_price_per_token
      + output_tokens * output_price_per_token
@@ -631,7 +720,7 @@ spring:
 | 風險 | 緩解措施 |
 |------|----------|
 | 訊息遺失 | Pub/Sub at-least-once 語意、記錄 log |
-| 解析失敗 | 容錯設計、記錄原始事件供 debug |
+| 解析失敗 | 容錯設計、只記錄事件類型與追蹤識別碼 |
 | 下游服務故障 | 解耦設計、訊息佇列緩衝 |
 
 ### 10.3 配置遷移

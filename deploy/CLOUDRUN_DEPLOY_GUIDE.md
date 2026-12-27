@@ -472,6 +472,8 @@ mkdir -p ~/cloudrun-deploy && cd ~/cloudrun-deploy
 
 ## Step 6: 準備配置檔
 
+Gate 在 Spring Boot 4.2.1 下使用的 `OTEL_EXPORTER_OTLP_ENDPOINT` 請填 Collector 的 HTTP 根網址（例如 `http://localhost:4318`），不要加結尾斜線或訊號路徑。[`application-gcp.yaml`](../src/main/resources/application-gcp.yaml) 會分別附加 `/v1/traces`、`/v1/logs` 與 `/v1/metrics`。
+
 在此步驟準備所有配置檔，下一步會統一存入 Secret Manager。
 
 ### 6.1 建立 OTel Collector 配置檔
@@ -655,6 +657,10 @@ Created version [1] of the secret [gate-config].
 
 ### 7.4 驗證所有 Secrets
 
+切換流量前，確認 `gate-cli` 兩種登入方式取得的 Access Token 都有 `exp`，且 `typ` 為 `at+jwt` 或 `application/at+jwt`。未標記的 JWT 一律回 401。請確認發行方已更新簽發格式，再從 Claude Code 發出實際請求。詳見[用途與受眾契約](../docs/FEATURE-USAGE-TRACKING.md#omnihubs-權杖相容性)。
+
+將 `GATE_OAUTH_CLIENT_ID` 設為與 `gate-cli` 相同的 OAuth client ID，產生 Cloud Run YAML 前先匯出此變數。Gate 不需要 client secret。未設定唯一的 client ID 時健康檢查仍可成功，但代理請求會回 401。可另用 `SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUERURI` 限定發行者。分別使用測試帳號的 Access Token 與 ID Token 驗證兩條路徑，後者應回 401，且上游與用量通道均無紀錄。
+
 ```bash
 echo "=== Secrets 清單 ==="
 gcloud secrets list --project=$PROJECT_ID --filter="name~gate"
@@ -751,6 +757,8 @@ spec:
             - name: http1
               containerPort: $APP_PORT
           env:
+            - name: GATE_OAUTH_CLIENT_ID
+              value: "$GATE_OAUTH_CLIENT_ID"
             - name: spring.profiles.active
               value: "gcp,$ENV_PROFILE"
             - name: spring.config.additional-location
@@ -854,6 +862,8 @@ gcloud run services add-iam-policy-binding $SERVICE_NAME \
 ---
 
 ## Step 11: 驗證部署
+
+部署前請對候選映像執行[原生映像的 SSE 驗收](../docs/UPGRADE_TO_SPRING_BOOT_4.md#原生映像的-sse-驗收)。部署後確認環境變數未覆寫 `spring.http.clients.imperative.factory=http-components`。以串流請求確認首筆事件能在上游結束前抵達。
 
 ### 11.1 取得服務 URL
 
@@ -1003,6 +1013,8 @@ spec:
             - name: http1
               containerPort: $APP_PORT
           env:
+            - name: GATE_OAUTH_CLIENT_ID
+              value: "$GATE_OAUTH_CLIENT_ID"
             - name: spring.profiles.active
               value: "gcp,$ENV_PROFILE"
             - name: spring.config.additional-location

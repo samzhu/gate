@@ -111,7 +111,7 @@ public class NativeImageHints {
 **重要**：
 - 所有需要 JSON 序列化的 Model 都要註冊
 - Java Record 的巢狀 Record 也要分別註冊
-- Builder 類別也要註冊（如 `UsageEventData.Builder.class`）
+- record payload 註冊反射提示即可
 
 ### 2.2 Joda-Time 資源已配置（不需修改）
 
@@ -345,181 +345,49 @@ volumes:
 
 ### 7.2 Binary Mode 的輸出格式
 
-**Pub/Sub Message 結構**：
+Gate 發布 CloudEvents binary mode 訊息。Spring Cloud Stream 使用 `usageEvent-out-0` binding，目的地為 `llm-gateway-usage`。
 
-```
-Message Attributes (CloudEvents 屬性):
-  ce-specversion: 1.0
-  ce-id: trace-id-xxx
-  ce-type: io.github.samzhu.gate.usage.v1
-  ce-source: /gate/messages
-  ce-subject: user@example.com
-  ce-time: 2025-01-01T00:00:00Z
-  ce-datacontenttype: application/json
-  content-type: application/json
-
-Message Body (只有 data):
-{
-  "trace_id": "xxx",
-  "model": "claude-sonnet-4-20250514",
-  "input_tokens": 100,
-  "output_tokens": 50,
-  ...
-}
+```text
+ce-specversion: 1.0
+ce-id: <trace id 或 UUID>
+ce-type: io.github.samzhu.gate.usage
+ce-source: /gate/usage
+ce-subject: <已驗證 JWT subject>
+ce-time: <UTC RFC 3339>
+ce-datacontenttype: application/json
 ```
 
 ### 7.3 Event Data 結構 (`UsageEventData`)
 
-CloudEvent 的 `data` 欄位使用 `UsageEventData` Record，完整定義如下：
+`data` 只用一種格式。數字欄位可省略或為 null，未知值不得補成零。
 
-**JSON 欄位對照表**：
+| JSON 欄位 | 類型 | 用途 |
+| --- | --- | --- |
+| `user_id` | String | 已驗證 JWT subject |
+| `event_time` | Timestamp | 事件時間，以 UTC 發送 |
+| `model` | String | 上游模型名稱 |
+| `stream` | boolean | 是否串流 |
+| `status` | String | `success`、`error`、`incomplete`、`client_disconnected` 或 `upstream_disconnected` |
+| `latency_ms` | Integer | Gate 觀察的請求耗時 |
+| `trace_id` | String | Gate trace ID |
+| `key_alias` | String | 伺服器端金鑰別名 |
+| `error_type` | String | 安全錯誤分類 |
+| `stop_reason` | String | 供應商完成狀態或停止原因 |
+| `provider` | String | `anthropic` 或 `openai` |
+| `response_id` | String | Anthropic message ID 或 OpenAI response ID |
+| `request_id` | String | 上游 request ID |
+| `input_tokens` | Integer | 包含快取的輸入用量 |
+| `output_tokens` | Integer | 包含推理的輸出用量 |
+| `cache_read_tokens` | Integer | 快取讀取明細 |
+| `cache_creation_tokens` | Integer | 快取建立明細 |
+| `reasoning_tokens` | Integer | OpenAI 推理明細 |
+| `raw_usage` | Object | 經安全過濾的供應商 usage 子樹 |
 
-| 分類 | JSON 欄位 | Java 欄位 | 類型 | 說明 |
-|------|----------|-----------|------|------|
-| **核心用量** | `model` | `model` | String | 模型名稱 (如 `claude-sonnet-4-20250514`) |
-| | `input_tokens` | `inputTokens` | int | 輸入 Token 數量 |
-| | `output_tokens` | `outputTokens` | int | 輸出 Token 數量 |
-| | `cache_creation_tokens` | `cacheCreationTokens` | int | 快取建立消耗的 Token |
-| | `cache_read_tokens` | `cacheReadTokens` | int | 從快取讀取的 Token |
-| | `total_tokens` | `totalTokens` | int | 總 Token 數 (input + output) |
-| **請求資訊** | `message_id` | `messageId` | String | Anthropic message ID (`msg_xxx`) |
-| | `latency_ms` | `latencyMs` | long | 請求延遲 (毫秒) |
-| | `stream` | `stream` | boolean | 是否為串流請求 |
-| | `stop_reason` | `stopReason` | String | 結束原因 (`end_turn`, `max_tokens` 等) |
-| **狀態追蹤** | `status` | `status` | String | 請求狀態 (`success` / `error`) |
-| | `error_type` | `errorType` | String | 錯誤類型 (若發生錯誤) |
-| **運維資訊** | `key_alias` | `keyAlias` | String | 使用的 API Key 別名 |
-| | `trace_id` | `traceId` | String | OpenTelemetry Trace ID |
-| | `anthropic_request_id` | `anthropicRequestId` | String | Anthropic request ID (`req_xxx`) |
+Anthropic `input_tokens` 只有在未快取、快取建立與快取讀取三個整數都已知時才輸出總和。OpenAI 直接使用 `usage.input_tokens` 和 `usage.output_tokens`。快取與推理明細不再加回共用數字。
 
-**完整 JSON 範例**：
+Gate 只接受物件型別的 usage。`raw_usage` 保留未知數字、巢狀用量與 `service_tier`、`inference_geo`、`type` 分類欄位。Gate 移除任意文字、憑證欄位與提示內容。串流只保存 Anthropic `message_start` 和最後一次有用量的 `message_delta` 快照，或 OpenAI Responses 終止事件的 response usage。
 
-```json
-{
-  "model": "claude-sonnet-4-20250514",
-  "input_tokens": 1250,
-  "output_tokens": 350,
-  "cache_creation_tokens": 0,
-  "cache_read_tokens": 500,
-  "total_tokens": 1600,
-  "message_id": "msg_01XFDUDYJgAACzvnptvVoYEL",
-  "latency_ms": 2340,
-  "stream": true,
-  "stop_reason": "end_turn",
-  "status": "success",
-  "error_type": null,
-  "key_alias": "primary",
-  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
-  "anthropic_request_id": "req_01234567890abcdef"
-}
-```
-
-**Java Record 定義** (`src/main/java/io/github/samzhu/gate/model/UsageEventData.java`)：
-
-<details>
-<summary>點擊展開完整程式碼</summary>
-
-```java
-package io.github.samzhu.gate.model;
-
-import com.fasterxml.jackson.annotation.JsonProperty;
-
-public record UsageEventData(
-    // === 核心用量 ===
-    String model,
-
-    @JsonProperty("input_tokens")
-    int inputTokens,
-
-    @JsonProperty("output_tokens")
-    int outputTokens,
-
-    @JsonProperty("cache_creation_tokens")
-    int cacheCreationTokens,
-
-    @JsonProperty("cache_read_tokens")
-    int cacheReadTokens,
-
-    @JsonProperty("total_tokens")
-    int totalTokens,
-
-    // === 請求資訊 ===
-    @JsonProperty("message_id")
-    String messageId,
-
-    @JsonProperty("latency_ms")
-    long latencyMs,
-
-    boolean stream,
-
-    @JsonProperty("stop_reason")
-    String stopReason,
-
-    // === 狀態追蹤 ===
-    String status,
-
-    @JsonProperty("error_type")
-    String errorType,
-
-    // === 運維資訊 ===
-    @JsonProperty("key_alias")
-    String keyAlias,
-
-    @JsonProperty("trace_id")
-    String traceId,
-
-    @JsonProperty("anthropic_request_id")
-    String anthropicRequestId
-) {
-    public static Builder builder() {
-        return new Builder();
-    }
-
-    public static class Builder {
-        private String model;
-        private int inputTokens;
-        private int outputTokens;
-        private int cacheCreationTokens;
-        private int cacheReadTokens;
-        private String messageId;
-        private long latencyMs;
-        private boolean stream;
-        private String stopReason;
-        private String status = "success";
-        private String errorType;
-        private String keyAlias;
-        private String traceId;
-        private String anthropicRequestId;
-
-        public Builder model(String model) { this.model = model; return this; }
-        public Builder inputTokens(int inputTokens) { this.inputTokens = inputTokens; return this; }
-        public Builder outputTokens(int outputTokens) { this.outputTokens = outputTokens; return this; }
-        public Builder cacheCreationTokens(int cacheCreationTokens) { this.cacheCreationTokens = cacheCreationTokens; return this; }
-        public Builder cacheReadTokens(int cacheReadTokens) { this.cacheReadTokens = cacheReadTokens; return this; }
-        public Builder messageId(String messageId) { this.messageId = messageId; return this; }
-        public Builder latencyMs(long latencyMs) { this.latencyMs = latencyMs; return this; }
-        public Builder stream(boolean stream) { this.stream = stream; return this; }
-        public Builder stopReason(String stopReason) { this.stopReason = stopReason; return this; }
-        public Builder status(String status) { this.status = status; return this; }
-        public Builder errorType(String errorType) { this.errorType = errorType; return this; }
-        public Builder keyAlias(String keyAlias) { this.keyAlias = keyAlias; return this; }
-        public Builder traceId(String traceId) { this.traceId = traceId; return this; }
-        public Builder anthropicRequestId(String anthropicRequestId) { this.anthropicRequestId = anthropicRequestId; return this; }
-
-        public UsageEventData build() {
-            int totalTokens = inputTokens + outputTokens;
-            return new UsageEventData(
-                model, inputTokens, outputTokens,
-                cacheCreationTokens, cacheReadTokens, totalTokens,
-                messageId, latencyMs, stream, stopReason,
-                status, errorType, keyAlias, traceId, anthropicRequestId
-            );
-        }
-    }
-}
-```
-
-</details>
+最終 429 只寫繁中安全日誌，不發布用量事件。Anthropic 沿用既有重試。重試成功只發布一筆成功事件。重試耗盡才回最終錯誤。`count_tokens` 不發布用量事件。
 
 ### 7.4 必要的依賴和配置
 
@@ -557,8 +425,8 @@ import org.springframework.messaging.Message;
 Message<UsageEventData> message = CloudEventMessageBuilder
     .withData(eventData)  // 直接傳 POJO，不需要 ObjectMapper！
     .setId(eventId)
-    .setType("io.github.samzhu.gate.usage.v1")
-    .setSource(URI.create("/gate/messages"))
+    .setType("io.github.samzhu.gate.usage")
+    .setSource(URI.create("/gate/usage"))
     .setTime(OffsetDateTime.now())
     .setSubject(subject)
     .setDataContentType("application/json")
@@ -609,31 +477,7 @@ dependencies {
 
 #### 7.7.2 定義 Event Data Record
 
-建議直接複製生產端的 `UsageEventData`，或定義相容的 Record：
-
-```java
-package com.example.consumer.model;
-
-import com.fasterxml.jackson.annotation.JsonProperty;
-
-public record UsageEventData(
-    String model,
-    @JsonProperty("input_tokens") int inputTokens,
-    @JsonProperty("output_tokens") int outputTokens,
-    @JsonProperty("cache_creation_tokens") int cacheCreationTokens,
-    @JsonProperty("cache_read_tokens") int cacheReadTokens,
-    @JsonProperty("total_tokens") int totalTokens,
-    @JsonProperty("message_id") String messageId,
-    @JsonProperty("latency_ms") long latencyMs,
-    boolean stream,
-    @JsonProperty("stop_reason") String stopReason,
-    String status,
-    @JsonProperty("error_type") String errorType,
-    @JsonProperty("key_alias") String keyAlias,
-    @JsonProperty("trace_id") String traceId,
-    @JsonProperty("anthropic_request_id") String anthropicRequestId
-) {}
-```
+消費端依 [`UsageEventData.java`](../src/main/java/io/github/samzhu/gate/model/UsageEventData.java) 定義接收型別。用量欄位使用可空整數。`raw_usage` 使用 JSON tree 或 map 保存，避免遺失未來新增的數字明細。
 
 #### 7.7.3 方式一：直接接收 POJO（推薦）
 
@@ -659,7 +503,7 @@ public class UsageEventConsumer {
             String ceId = (String) message.getHeaders().get("ce-id");
 
             System.out.println("Event ID: " + ceId);
-            System.out.println("Type: " + ceType);           // io.github.samzhu.gate.usage.v1
+            System.out.println("Type: " + ceType);           // io.github.samzhu.gate.usage
             System.out.println("Subject: " + ceSubject);     // user@example.com
             System.out.println("Model: " + data.model());    // claude-sonnet-4-20250514
             System.out.println("Input Tokens: " + data.inputTokens());
@@ -757,7 +601,7 @@ def callback(message):
     # Data 從 message body 讀取
     data = json.loads(message.data.decode("utf-8"))
 
-    print(f"Type: {ce_type}")           # io.github.samzhu.gate.usage.v1
+    print(f"Type: {ce_type}")           # io.github.samzhu.gate.usage
     print(f"Subject: {ce_subject}")     # user@example.com
     print(f"Model: {data['model']}")    # claude-sonnet-4-20250514
 
@@ -786,10 +630,22 @@ func callback(ctx context.Context, msg *pubsub.Message) {
 
 ### 8.1 本地開發 Checklist
 
-1. 複製 `config/application-secrets.properties.example` 為 `config/application-secrets.properties`
-2. 填入實際的 JWT JWKS URL 和 Anthropic API Key
-3. 啟動 Docker Compose (RabbitMQ)
-4. 執行應用程式，確認 profiles 為 `local,dev`
+1. 啟動 Docker。在儲存庫根目錄執行 `cp -n config/application-secrets.properties.example config/application-secrets.properties`，保留已有的設定。
+2. 填入 JWKS URL、與 gate-cli 共用的 OAuth client ID 和上游金鑰。Claude Code 需使用[明確標記用途的 Access Token](FEATURE-USAGE-TRACKING.md#omnihubs-權杖相容性)。
+3. 執行 `./gradlew bootRun`。沿用預設的 `local,dev`，讓 `dev` 載入本機設定。Spring Boot 會從 [compose.yaml](../compose.yaml) 啟動 RabbitMQ 和 Grafana LGTM，無須先手動執行 `docker compose up`。
+4. 執行 `docker compose ps`，確認兩個服務皆為 `healthy`。檢查 [Gate 健康狀態](http://localhost:8080/actuator/health)、[Grafana](http://localhost:3000) 與 [RabbitMQ 管理介面](http://localhost:15672)。健康檢查無法證明實際的權杖或上游金鑰有效。
+
+#### 選擇本機服務的啟停方式
+
+| 開發情境 | 操作 | Gate 關閉後 |
+| --- | --- | --- |
+| 一般開發 | `./gradlew bootRun` | Spring Boot 停止由它啟動的 Compose 服務 |
+| 重啟 Gate 時保留服務 | `./gradlew bootRun --args='--spring.docker.compose.lifecycle-management=start-only'` | 服務繼續執行，用完後執行 `docker compose stop` |
+| 已手動啟動同一組服務 | `docker compose up -d` 後執行 `./gradlew bootRun` | Spring Boot 沿用服務，關閉 Gate 時不會停止它們 |
+
+若其他應用程式需要共用這組服務，可在該應用程式以 `spring.docker.compose.file` 指向 Gate 的 Compose 檔。請確認使用同一個 Compose 專案，並在啟動服務的應用程式設定 `start-only`。另見 [Spring Boot 共用服務指南](https://docs.spring.io/spring-boot/how-to/docker-compose.html)與[開發服務生命週期](https://docs.spring.io/spring-boot/reference/features/dev-services.html#features.dev-services.docker-compose)。
+
+`spring-boot-docker-compose` 僅列在 Gradle 的 `developmentOnly`。一般 `./gradlew test` 使用本機 JWKS、模擬上游及測試通道，無須先啟動本機服務。獨立的 [compose.auth.yaml](../compose.auth.yaml) 只供手動驗證一般 JWT 遭拒，並非 Gate 的登入服務。
 
 ### 8.2 新增機敏配置的步驟
 

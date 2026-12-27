@@ -2,7 +2,9 @@
 
 ## 概述
 
-LLM Gateway 使用 Spring Boot 4.0 + OpenTelemetry 實現完整的可觀測性三大支柱：
+Gate 的應用程式日誌使用繁體中文。排查轉送問題時，請用 `traceId` 串接路由與用量發布紀錄，再用 `anthropicRequestId` 對照上游。金鑰只記錄 `keyAlias`，使用者識別碼保留在受控的用量事件內。請勿以舊版英文訊息或使用者帳號作為日誌告警條件。Spring、Tomcat 和訊息通道套件仍沿用各自的日誌語言。
+
+LLM Gateway 使用 Spring Boot 4.2.1 + OpenTelemetry 實現完整的可觀測性三大支柱：
 
 | 信號 | 用途 | 本地開發 | GCP 生產 |
 |------|------|---------|---------|
@@ -124,7 +126,7 @@ spring:
 
 ```yaml
 # application.yaml
-spring:
+management:
   observations:
     annotations:
       enabled: true  # 啟用 @Observed 註解
@@ -159,16 +161,12 @@ public CompletableFuture<String> asyncMethod() { ... }
 
 ### 依賴配置 (build.gradle)
 
+Starter 已包含追蹤與 OTLP 指標依賴。GCP 9.0.0 會覆寫 OpenTelemetry API 版本，請一併保留[升級紀錄](UPGRADE_TO_SPRING_BOOT_4.md)說明的 BOM 設定。
+
 ```groovy
 dependencies {
     // OpenTelemetry Starter (Spring Boot 4.0 新增)
     implementation 'org.springframework.boot:spring-boot-starter-opentelemetry'
-
-    // Micrometer Tracing
-    implementation 'org.springframework.boot:spring-boot-micrometer-tracing'
-
-    // OTLP Metrics Registry
-    runtimeOnly 'io.micrometer:micrometer-registry-otlp'
 
     // Docker Compose 整合 (開發環境自動偵測)
     developmentOnly 'org.springframework.boot:spring-boot-docker-compose'
@@ -300,7 +298,7 @@ Claude Code CLI                    Gateway (Cloud Run)                Anthropic 
   "timestamp": "2025-11-26 16:38:50.734",
   "level": "INFO",
   "logger": "io.github.samzhu.gate.handler.StreamingProxyHandler",
-  "message": "Stream completed: subject=user@example.com, ...",
+  "message": "串流處理結束 keyAlias=primary, traceId=..., anthropicRequestId=..., messageId=...",
   "trace_id": "b3639b325cad5960d69029c3fd8f61c6",
   "span_id": "027638326a72526b"
 }
@@ -323,6 +321,8 @@ services:
 ```
 
 ### 自動偵測機制
+
+執行 `./gradlew bootRun` 即可啟動本機服務。需要跨次執行保留 Grafana 或 RabbitMQ 時，請參閱[本機服務的啟停方式](DEVELOPMENT-NOTES.md#選擇本機服務的啟停方式)。
 
 Spring Boot Docker Compose 整合會：
 1. 讀取 `compose.yaml`

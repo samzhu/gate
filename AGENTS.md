@@ -14,9 +14,10 @@
 | 日誌、指標與追蹤 | [可觀測性說明](docs/OBSERVABILITY.md)、`config/ObservabilityConfig.java` | 請求與追蹤的關聯、敏感資料遮蔽 |
 | 設定、建置與部署 | `src/main/resources/`、`config/`、[原生映像說明](docs/GRAALVM-NATIVE-IMAGE.md)、[部署指南](deploy/CLOUDRUN_DEPLOY_GUIDE.md)、[發布流程](.github/workflows/release.yml) | 各環境的設定來源、預先編譯與執行時的差異 |
 
-- 以 `build.gradle` 和 `gradle/wrapper/gradle-wrapper.properties` 核對工具與相依套件版本。使用儲存庫內的 Gradle Wrapper，目前 Java 工具鏈為 JDK 25。
-- 用實作、啟用的環境設定與測試核對現況。需求書、開發計畫與升級提案只代表預期方向。若資料互相矛盾，列出差異與影響，釐清後再改動有爭議的行為。
-- 升級套件、沿用舊結論或遇到文件與實作不符時，以 Gradle 實際解析的版本查閱對應的官方文件。必要時查閱同版原始碼或用最小案例重現。在設計紀錄註明版本、查核日期、章節連結與未確認事項。
+- 先說明具體案例、現況與驗收方式。以程式、啟用的 profile 與測試核對需求書、計畫和提案。若有矛盾，列出差異與影響，證據不足時保留既有行為。
+- 核對 `build.gradle` 與 `gradle/wrapper/gradle-wrapper.properties`，使用專案的 Gradle Wrapper 和 JDK 25。查相依版本時執行 `./gradlew dependencies --configuration testRuntimeClasspath`，追查選版原因用 `./gradlew dependencyInsight --dependency httpclient5 --configuration testRuntimeClasspath`。依案例替換套件名稱，查執行期改用 `runtimeClasspath`。
+- 日常技術決策也要先上官網查證。增刪依賴、調整預設值、profile、Compose、測試或 AOT 前，開啟實際版本的官方參考文件、發行說明、遷移指南或範例，對照最新穩定版差異。勿只憑記憶或搜尋摘要決定，也勿因有新版就升級。
+- 行為不明時查同版原始碼或 Javadoc，從相同的正常入口送入相同資料，每次只改一項做對照。在 `docs/` 相關文件分列官方保證與 Gate 的選擇，記錄查核日期、適用版本、官方原文連結、決定與理由、指令、實測結果及未驗範圍。
 
 ## 設計與文件
 
@@ -40,6 +41,7 @@
 - 修改端點時，列明路徑、方法、驗證要求、輸入限制、轉送範圍與回應。入口檢查協定格式，身分取自已驗證的安全上下文。分開處理 Spring Security 提前拒絕、Gate 本地錯誤與上游錯誤，保留各自的狀態碼與錯誤格式。
 - 為新增或修改的端點處理方法、公開服務契約及錯誤轉換方法撰寫繁體中文 Javadoc。摘要說明目的，依需要用 `@param`、`@return`、`@throws` 記錄限制、預設值、空值、副作用與補救方式。只有呼叫端需要不同處置時才新增專用例外。
 - 維持用戶端可觀察的狀態碼、必要標頭、內容類型與回應格式。伺服器傳送事件（SSE）須依序送達，避免為了統計用量而等完整回應才轉送。串流已開始後，另行處理斷線與錯誤，避免混入第二份 JSON 回應。
+- 對 retry 保護的可重試錯誤，每次先以安全欄位記錄日誌，不把中間失敗回給前端或使用者。重試成功只回成功結果，重試耗盡才依契約回最終錯誤。非可重試錯誤直接依契約回覆。串流已送出後不得重播，也不得附加第二份回應。JDK `HttpClient` 內部連線重試沒有逐次回呼，應用程式看不到每次嘗試；勿把它描述為已逐次記錄的應用層重試。
 - 區分用戶端身分憑證與上游 API 金鑰。只轉送必要標頭，金鑰追蹤使用別名。日誌、追蹤、事件、錯誤訊息與測試資料不得洩漏真實憑證或完整對話。
 - 區分上游回報的用量、Gate 解析出的資料與事件發布結果。缺少用量時不可自行推定為零。變更 CloudEvents 欄位或型別前，先確認既有消費端能否相容。
 - 用量事件的發生時間沿用 `Instant`，對外依契約轉成 UTC。解析時保留輸入時差所代表的時間點。邏輯依賴當下時間時，注入可控制的 `Clock`，測試同一時間點以不同時差表示的結果。
@@ -54,10 +56,13 @@
 
 | 變更類型 | 驗證方式 |
 | --- | --- |
-| 開發中 | 先執行最小相關測試，例如 `./gradlew test --tests 'io.github.samzhu.gate.GateApplicationTests.contextLoads'` |
-| 程式碼、設定或建置 | 執行 `./gradlew check`。現有的 `GateApplicationTests.contextLoads` 只驗證應用程式環境能否載入 |
-| 影響原生映像、反射或條件式設定 | 加跑 `./gradlew processAot`。需要驗證完整映像時，確認 Docker 可用後執行 `./gradlew bootBuildImage --imageName=gate:local` |
+| 開發中 | 先跑最小相關測試。`GateApplicationTests.contextLoads` 只證明應用程式環境能載入 |
+| 程式碼、設定或建置 | `./gradlew check` 包含 `GatewayIntegrationTests`，使用本機 JWKS、模擬上游與測試訊息通道（test binder） |
+| 外部簽發的 JWT | 依[重跑方式](docs/FEATURE-USAGE-TRACKING.md#重跑方式)啟動模擬服務，加上 `-PmockAuth=true` 驗證一般 JWT 遭拒 |
+| 影響原生映像、反射或條件式設定 | 加跑 `./gradlew processAot`。驗收映像時，確認 Docker 可用，執行 `./gradlew bootBuildImage --imageName=gate:local`，再依 [Gateway 驗收指引](README.md#gateway-acceptance-tests) 加上 `-PgateImage=gate:local` 執行測試，驗證首筆 SSE 在上游結束前抵達 |
 | 僅修改文件 | 核對連結、路徑、指令與範例，檢視 Markdown 排版及空白字元 |
+
+測試須實際執行，不能以 dry-run、編譯或建置映像代替。回報前核對測試報告中的執行、跳過與失敗數。
 
 ### 回歸測試與驗收
 
