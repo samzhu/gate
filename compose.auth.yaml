@@ -1,0 +1,25 @@
+# 僅供本機測試。此服務允許呼叫者指定身分，請勿將其公鑰設為正式環境的信任來源。
+services:
+  gate-test-auth:
+    image: ghcr.io/navikt/mock-oauth2-server:8.1.0
+    ports:
+      - "127.0.0.1:8090:8080"
+    environment:
+      JSON_CONFIG: |
+        {
+          "tokenCallbacks": [{
+            "issuerId": "gate",
+            "tokenExpiry": 600,
+            "requestMappings": [{
+              "requestParam": "subject",
+              "match": "*",
+              "claims": {
+                "sub": "$${subject}",
+                "user_id": "claim-decoy",
+                "email": "fixture@example.invalid",
+                "scope": ["project.read"],
+                "aud": ["gate-cli-test"]
+              }
+            }]
+          }]
+        }

@@ -42,4 +42,4 @@ out/
 config/application-secrets.*
 # 但保留範例檔供參考 (使用 ! 否定模式)
 !config/application-secrets.*.example
-test/
+/test/
