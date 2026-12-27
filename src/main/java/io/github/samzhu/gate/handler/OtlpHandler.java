@@ -24,8 +24,11 @@ public class OtlpHandler {
 
     private static final Logger log = LoggerFactory.getLogger(OtlpHandler.class);
 
+    /**
+     * 初始化本機遙測接收器，不建立外部連線。
+     */
     public OtlpHandler() {
-        log.info("OtlpHandler initialized");
+        log.info("遙測接收處理器已初始化");
     }
 
     /**
@@ -38,7 +41,7 @@ public class OtlpHandler {
      * @return HTTP 回應（200 OK）
      */
     public ServerResponse handleEventLoggingBatch(ServerRequest request) {
-        log.debug("Received Anthropic 1P telemetry batch (stub, discarding)");
+        log.debug("收到用戶端遙測資料，已在本機捨棄");
         return ServerResponse.ok().build();
     }
 }

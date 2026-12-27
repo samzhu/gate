@@ -1,9 +1,9 @@
 plugins {
 	id 'java'
-	id 'org.springframework.boot' version '3.5.8'
+	id 'org.springframework.boot' version '4.2.1'
 	id 'io.spring.dependency-management' version '1.1.7'
-	id 'org.graalvm.buildtools.native' version '0.10.6'
-	id 'org.cyclonedx.bom' version '2.3.0'
+	id 'org.graalvm.buildtools.native' version '1.1.21'
+	id 'org.cyclonedx.bom' version '3.6.1'
 	id 'com.gorylenko.gradle-git-properties' version '2.5.4' // https://plugins.gradle.org/plugin/com.gorylenko.gradle-git-properties
 }
 
@@ -28,21 +28,20 @@ repositories {
 }
 
 ext {
-	set('springCloudVersion', "2025.0.0")
-	set('springCloudGcpVersion', "7.4.1")
+	set('springCloudVersion', "2026.0.1")
+	set('springCloudGcpVersion', "9.0.0")
 }
 
 dependencies {
 	implementation 'org.springframework.boot:spring-boot-starter-actuator'
 	// AOP 支援 - @Observed 等 Micrometer 註解需要
-	implementation 'org.springframework.boot:spring-boot-starter-aop'
-	implementation 'org.springframework.boot:spring-boot-starter-oauth2-resource-server'
-	implementation 'org.springframework.boot:spring-boot-starter-json'
+	implementation 'org.springframework.boot:spring-boot-starter-aspectj'
+	implementation 'org.springframework.boot:spring-boot-starter-security-oauth2-resource-server'
+	implementation 'org.springframework.boot:spring-boot-starter-webmvc'
+	// 明確提供 RestClient 指定的 HTTP 實作，避免依賴 RabbitMQ binder 間接引入。
+	runtimeOnly 'org.apache.httpcomponents.client5:httpclient5'
 	implementation 'org.springframework.boot:spring-boot-starter-validation'
-	implementation 'io.micrometer:micrometer-tracing-bridge-otel'
-	// OTLP Tracing 導出 - 將 traces 發送到 OTel Collector
-	// 參考: https://docs.spring.io/spring-boot/reference/actuator/tracing.html
-	runtimeOnly 'io.opentelemetry:opentelemetry-exporter-otlp'
+	implementation 'org.springframework.boot:spring-boot-starter-opentelemetry'
 	implementation 'org.springframework.cloud:spring-cloud-starter-circuitbreaker-resilience4j'
 	implementation 'org.springframework.cloud:spring-cloud-starter-gateway-server-webmvc'
 	implementation 'org.springframework.cloud:spring-cloud-stream'
@@ -58,26 +57,37 @@ dependencies {
 	compileOnly 'org.projectlombok:lombok'
 	developmentOnly 'org.springframework.boot:spring-boot-devtools'
 	developmentOnly 'org.springframework.boot:spring-boot-docker-compose'
-	runtimeOnly 'io.micrometer:micrometer-registry-otlp'
 	annotationProcessor 'org.springframework.boot:spring-boot-configuration-processor'
 	annotationProcessor 'org.projectlombok:lombok'
 	testImplementation 'org.springframework.boot:spring-boot-starter-test'
 	testImplementation 'org.springframework.boot:spring-boot-testcontainers'
 	testImplementation 'org.springframework.cloud:spring-cloud-stream-test-binder'
-	testImplementation 'org.testcontainers:gcloud'
-	testImplementation 'org.testcontainers:junit-jupiter'
+	testImplementation 'org.testcontainers:testcontainers-gcloud'
+	testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
 dependencyManagement {
 	imports {
-		mavenBom "org.springframework.cloud:spring-cloud-dependencies:${springCloudVersion}"
 		mavenBom "com.google.cloud:spring-cloud-gcp-dependencies:${springCloudGcpVersion}"
+		mavenBom "org.springframework.cloud:spring-cloud-dependencies:${springCloudVersion}"
+		// GCP 9.0.0 將 API 降至 1.62.0，需與 Boot 4.2.1 的追蹤 SDK 對齊，否則 HTTP 請求會回傳 500。
+		mavenBom 'io.opentelemetry:opentelemetry-bom:1.68.0'
 	}
 }
 
 tasks.named('test') {
-	useJUnitPlatform()
+	def gateImage = providers.gradleProperty('gateImage')
+	useJUnitPlatform {
+		if (!gateImage.isPresent()) excludeTags 'gateway-image'
+	}
+	if (gateImage.isPresent()) {
+		systemProperty 'gate.test.image', gateImage.get()
+		// 同一個本機標籤可能指向剛重建的映像。
+		outputs.upToDateWhen { false }
+	}
+	// 指定 mockAuth 時，另驗證外部簽發的普通 JWT 會被拒絕。
+	systemProperty 'gate.test.mockAuth', providers.gradleProperty('mockAuth').getOrElse('false')
 }
 
 // Native Image 配置

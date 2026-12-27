@@ -23,11 +23,14 @@ import org.springframework.core.task.support.ContextPropagatingTaskDecorator;
 @Configuration
 public class ObservabilityConfig {
 
+    /** 建立非同步追蹤設定，工作裝飾器由 Spring 管理。 */
+    public ObservabilityConfig() {}
+
     /**
-     * Context 傳播 TaskDecorator
+     * 保留非同步工作的追蹤資訊。
      *
-     * <p>Spring Boot 3.2+ 會自動將此 bean 套用到 auto-configured executor，
-     * 確保 TraceContext 在 Virtual Threads 間正確傳播。
+     * <p>Spring Boot 會將此裝飾器套用到自動設定的工作執行器，
+     * 讓虛擬執行緒可以沿用呼叫端的追蹤資訊。
      *
      * @return ContextPropagatingTaskDecorator 實例
      */

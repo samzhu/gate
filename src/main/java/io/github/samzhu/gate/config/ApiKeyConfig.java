@@ -18,7 +18,7 @@ package io.github.samzhu.gate.config;
  *         value: sk-ant-api03-xxx...
  * </pre>
  *
- * @param alias API Key 別名（必填，用於追蹤）
+ * @param alias 金鑰別名（必填，用於追蹤）
  * @param value 實際的 Anthropic API Key（必填）
  * @see AnthropicProperties
  */
@@ -26,6 +26,13 @@ public record ApiKeyConfig(
     String alias,
     String value
 ) {
+    /**
+     * 驗證金鑰設定，例外訊息不包含金鑰值。
+     *
+     * @param alias 供日誌和用量事件使用的別名
+     * @param value 送往上游的憑證
+     * @throws IllegalArgumentException 別名或金鑰缺漏或只有空白時
+     */
     public ApiKeyConfig {
         if (alias == null || alias.isBlank()) {
             throw new IllegalArgumentException("API Key alias cannot be blank");

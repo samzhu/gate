@@ -31,10 +31,9 @@ import io.github.samzhu.gate.model.UsageEventData;
 @Configuration
 @ImportRuntimeHints(NativeImageHints.JodaTimeResourcesHints.class)
 @RegisterReflectionForBinding({
-    // CloudEvents payload - API usage
+    // 用量事件的資料本文
     UsageEventData.class,
-    UsageEventData.Builder.class,
-    // SSE Stream parsing
+    // 解析 SSE 串流事件
     StreamEvent.class,
     StreamEvent.Message.class,
     StreamEvent.Delta.class,
@@ -42,6 +41,9 @@ import io.github.samzhu.gate.model.UsageEventData;
     StreamEvent.ContentBlock.class
 })
 public class NativeImageHints {
+
+    /** 供 Spring 掃描原生映像所需的反射與資源提示。 */
+    public NativeImageHints() {}
 
     /**
      * Joda-Time 資源提示註冊器

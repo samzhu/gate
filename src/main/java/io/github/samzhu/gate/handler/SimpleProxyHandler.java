@@ -34,13 +34,10 @@ public class SimpleProxyHandler {
     private final RestClient restClient;
 
     /**
-     * 建構子
-     *
-     * <p>重要：使用 Spring 自動配置的 {@code RestClient.Builder} 來建立 {@code RestClient}，
-     * 這樣才能自動啟用 Tracing 功能（Trace Context 傳播、子 Span 建立）。
+     * 使用 Spring 提供的 HTTP 用戶端建立器，讓上游呼叫沿用目前的追蹤資訊。
      *
      * @param anthropicProperties Anthropic API 配置
-     * @param restClientBuilder Spring 自動配置的 RestClient.Builder（已包含 Tracing instrumentation）
+     * @param restClientBuilder Spring 自動配置的 RestClient.Builder（已包含 追蹤功能）
      * @see <a href="https://docs.spring.io/spring-boot/reference/actuator/tracing.html">Spring Boot Tracing</a>
      */
     public SimpleProxyHandler(AnthropicProperties anthropicProperties, RestClient.Builder restClientBuilder) {
@@ -54,11 +51,11 @@ public class SimpleProxyHandler {
      * 代理請求到指定的 Anthropic API 端點
      *
      * @param path             API 路徑（例如 /v1/messages/count_tokens）
-     * @param requestBody      請求體
+     * @param requestBody      請求本文
      * @param apiKey           Anthropic API Key
-     * @param keyAlias         API Key 別名（用於日誌）
-     * @param anthropicHeaders 所有 anthropic-* headers（透明轉發）
-     * @return ServerResponse
+     * @param keyAlias         金鑰別名（用於日誌）
+     * @param anthropicHeaders 用戶端的 anthropic-* 標頭，僅轉送首值非空白的欄位
+     * @return 上游狀態碼及 JSON 本文，轉送失敗時回傳 502
      */
     public ServerResponse proxyRequest(String path, String requestBody, String apiKey,
                                         String keyAlias, Map<String, String> anthropicHeaders) {
@@ -71,20 +68,20 @@ public class SimpleProxyHandler {
                 .contentType(MediaType.APPLICATION_JSON)
                 .header("x-api-key", apiKey);
 
-            // 設定預設 anthropic-version（如果客戶端沒有提供）
+            // 設定預設 anthropic-version（如果用戶端沒有提供）
             if (!anthropicHeaders.containsKey("anthropic-version")) {
                 requestSpec.header("anthropic-version", "2023-06-01");
             }
 
-            // 透明轉發所有 anthropic-* headers
+            // 透明轉發帶有 anthropic-* 前綴的標頭
             for (Map.Entry<String, String> entry : anthropicHeaders.entrySet()) {
                 requestSpec.header(entry.getKey(), entry.getValue());
             }
 
-            log.debug("Proxying request: path={}, keyAlias={}", path, keyAlias);
+            log.debug("開始轉送請求 path={}, keyAlias={}", path, keyAlias);
 
             // 使用 exchange() 方法來取得完整的回應資訊
-            // exchange() 會自動傳播 Trace Context 並建立子 Span
+            // 使用已配置追蹤的 RestClient，讓上游呼叫沿用入口請求的追蹤識別碼。
             return requestSpec.body(requestBody)
                 .exchange((request, response) -> {
                     String responseBody = new String(response.getBody().readAllBytes());
@@ -94,10 +91,14 @@ public class SimpleProxyHandler {
                     String anthropicRequestId = response.getHeaders().getFirst("request-id");
 
                     if (!statusCode.is2xxSuccessful()) {
-                        log.warn("Upstream error: path={}, status={}, anthropicRequestId={}, latencyMs={}",
-                            path, statusCode.value(), anthropicRequestId, latencyMs);
+                        if (statusCode.value() == 429) {
+                            log.warn("Anthropic 上游回傳 429，略過用量事件 path={}, latencyMs={}", path, latencyMs);
+                        } else {
+                            log.warn("Anthropic 上游回傳非成功狀態 path={}, status={}, requestIdPresent={}, latencyMs={}",
+                                path, statusCode.value(), anthropicRequestId != null, latencyMs);
+                        }
                     } else {
-                        log.debug("Proxy completed: path={}, keyAlias={}, anthropicRequestId={}, latencyMs={}",
+                        log.debug("請求轉送完成 path={}, keyAlias={}, anthropicRequestId={}, latencyMs={}",
                             path, keyAlias, anthropicRequestId, latencyMs);
                     }
 
@@ -107,11 +108,14 @@ public class SimpleProxyHandler {
                 });
 
         } catch (Exception e) {
-            log.error("Unexpected error during proxy request to {}: {}", path, e.getMessage(), e);
+            log.error("請求轉送失敗 path={}, type={}", path, e.getClass().getSimpleName());
             return buildErrorResponse(e.getMessage());
         }
     }
 
+    /**
+     * 將上游連線或讀取失敗轉成 HTTP 502，計算 Token 的請求不發布用量。
+     */
     private ServerResponse buildErrorResponse(String message) {
         String errorBody = String.format(
             "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"%s\"}}",

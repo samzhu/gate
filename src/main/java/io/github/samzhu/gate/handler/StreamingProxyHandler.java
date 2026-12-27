@@ -17,9 +17,10 @@ import org.springframework.web.context.request.async.AsyncRequestNotUsableExcept
 import org.springframework.web.servlet.function.ServerResponse;
 
 import io.micrometer.tracing.Tracer;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 
 import io.github.samzhu.gate.config.AnthropicProperties; // 用於建構子中取得 baseUrl
+import io.github.samzhu.gate.model.UsageEventData;
 import io.github.samzhu.gate.model.UsageEventData;
 import io.github.samzhu.gate.service.UsageEventPublisher;
 import io.github.samzhu.gate.util.SseParser;
@@ -31,7 +32,7 @@ import io.github.samzhu.gate.util.TokenExtractor;
  * <p>處理 Claude API 的 SSE（Server-Sent Events）串流回應，執行以下功能：
  * <ul>
  *   <li>代理請求到 Anthropic API（{@code stream: true}）</li>
- *   <li>透傳 SSE 事件給客戶端（即時回應）</li>
+ *   <li>透傳 SSE 事件給用戶端（即時回應）</li>
  *   <li>解析 SSE 事件提取 Token 用量：
  *       <ul>
  *         <li>{@code message_start} - 提取 input_tokens、model、message_id</li>
@@ -58,15 +59,12 @@ public class StreamingProxyHandler {
     private final Tracer tracer;
 
     /**
-     * 建構子
-     *
-     * <p>重要：使用 Spring 自動配置的 {@code RestClient.Builder} 來建立 {@code RestClient}，
-     * 這樣才能自動啟用 Tracing 功能（Trace Context 傳播、子 Span 建立）。
+     * 使用 Spring 提供的 HTTP 用戶端建立器，讓上游呼叫沿用目前的追蹤資訊。
      *
      * @param anthropicProperties Anthropic API 配置
      * @param usageEventPublisher 用量事件發布器
      * @param objectMapper JSON 物件映射器
-     * @param restClientBuilder Spring 自動配置的 RestClient.Builder（已包含 Tracing instrumentation）
+     * @param restClientBuilder Spring 自動配置的 RestClient.Builder（已包含 追蹤功能）
      * @param tracer Micrometer Tracer
      * @see <a href="https://docs.spring.io/spring-boot/reference/actuator/tracing.html">Spring Boot Tracing</a>
      */
@@ -88,12 +86,12 @@ public class StreamingProxyHandler {
     /**
      * 處理串流請求，返回 ServerResponse
      *
-     * @param requestBody      請求體
+     * @param requestBody      請求本文
      * @param apiKey           Anthropic API Key
      * @param subject          用戶識別碼
-     * @param keyAlias         API Key 別名
-     * @param anthropicHeaders 所有 anthropic-* headers（透明轉發）
-     * @return ServerResponse with SSE
+     * @param keyAlias         金鑰別名
+     * @param anthropicHeaders 用戶端的 anthropic-* 標頭，僅轉送首值非空白的欄位
+     * @return 成功時逐筆送出 SSE，上游拒絕時以單筆資料事件回傳錯誤本文
      */
     public ServerResponse handleStreaming(String requestBody, String apiKey, String subject,
                                            String keyAlias, Map<String, String> anthropicHeaders) {
@@ -112,10 +110,11 @@ public class StreamingProxyHandler {
     private void processStream(ServerResponse.SseBuilder sseBuilder, String requestBody, String apiKey,
                                String subject, String keyAlias, String traceId,
                                Map<String, String> anthropicHeaders) {
-        TokenExtractor tokenExtractor = new TokenExtractor();
+        TokenExtractor tokenExtractor = new TokenExtractor(objectMapper);
         SseParser sseParser = new SseParser(objectMapper);
         final String[] status = {"success"};
         final String[] anthropicRequestId = {null};
+        final int[] upstreamStatus = {0};
 
         try {
             // 建立 RestClient 請求
@@ -124,30 +123,31 @@ public class StreamingProxyHandler {
                 .contentType(MediaType.APPLICATION_JSON)
                 .header("x-api-key", apiKey);
 
-            // 設定預設 anthropic-version（如果客戶端沒有提供）
+            // 設定預設 anthropic-version（如果用戶端沒有提供）
             if (!anthropicHeaders.containsKey("anthropic-version")) {
                 requestSpec.header("anthropic-version", "2023-06-01");
             }
 
-            // 透明轉發所有 anthropic-* headers
+            // 透明轉發帶有 anthropic-* 前綴的標頭
             for (Map.Entry<String, String> entry : anthropicHeaders.entrySet()) {
                 requestSpec.header(entry.getKey(), entry.getValue());
             }
 
             // 使用 exchange() 方法來取得 InputStream，這樣可以處理串流回應
-            // exchange() 會自動傳播 Trace Context 並建立子 Span
+            // 使用已配置追蹤的 RestClient，讓上游呼叫沿用入口請求的追蹤識別碼。
             requestSpec.body(requestBody)
                 .exchange((request, response) -> {
                     try {
-                        // 從回應 header 提取 Anthropic request-id
+                        // 從回應標頭取得 Anthropic request-id
                         anthropicRequestId[0] = response.getHeaders().getFirst("request-id");
                         HttpStatusCode statusCode = response.getStatusCode();
+                        upstreamStatus[0] = statusCode.value();
 
                         if (!statusCode.is2xxSuccessful()) {
                             try (InputStream errorStream = response.getBody()) {
                                 String errorBody = new String(errorStream.readAllBytes(), StandardCharsets.UTF_8);
-                                log.error("Upstream error: status={}, body={}, anthropicRequestId={}",
-                                    statusCode.value(), errorBody, anthropicRequestId[0]);
+                            log.warn("Anthropic 上游回傳非成功狀態 status={}, requestIdPresent={}",
+                                statusCode.value(), anthropicRequestId[0] != null);
                                 sseBuilder.data(errorBody);
                                 sseBuilder.complete();
                                 status[0] = "error";
@@ -159,17 +159,16 @@ public class StreamingProxyHandler {
                         processStreamResponse(response.getBody(), sseBuilder, sseParser, tokenExtractor);
                         return null;
                     } catch (AsyncRequestNotUsableException e) {
-                        // 客戶端提前斷開連接
-                        log.warn("Client disconnected during streaming: {} (this is common for long LLM responses)",
-                            e.getMessage());
+                        // 用戶端提前斷開連接
+                        log.warn("用戶端已中斷串流 type={}", e.getClass().getSimpleName());
                         status[0] = "client_disconnected";
                         return null;
                     } catch (IOException e) {
                         if (isClientDisconnectedException(e)) {
-                            log.warn("Client disconnected (Broken pipe) during streaming: {}", e.getMessage());
+                            log.warn("寫入串流時用戶端已斷線 type={}", e.getClass().getSimpleName());
                             status[0] = "client_disconnected";
                         } else {
-                            log.error("IO error during streaming: {}", e.getMessage(), e);
+                            log.error("串流讀寫失敗 type={}", e.getClass().getSimpleName());
                             status[0] = "error";
                             try {
                                 sseBuilder.error(e);
@@ -179,73 +178,73 @@ public class StreamingProxyHandler {
                     }
                 });
         } catch (Exception e) {
-            // 檢查根本原因是否為客戶端斷開
+            // 檢查根本原因是否為用戶端斷開
             if (isClientDisconnectedException(e)) {
-                log.warn("Client disconnected during streaming: {}", e.getMessage());
+                log.warn("用戶端已中斷串流 type={}", e.getClass().getSimpleName());
                 status[0] = "client_disconnected";
             } else {
-                log.error("Unexpected error during streaming: {}", e.getMessage(), e);
+                log.error("串流處理失敗 type={}", e.getClass().getSimpleName());
                 status[0] = "error";
                 try {
                     sseBuilder.error(e);
                 } catch (Exception ignored) {}
             }
         } finally {
-            publishUsageEvent(tokenExtractor, status[0], keyAlias, traceId, anthropicRequestId[0], subject);
+            if (upstreamStatus[0] != 429) {
+                publishUsageEvent(tokenExtractor, status[0], keyAlias, traceId, anthropicRequestId[0], subject);
+            }
         }
     }
 
     /**
-     * 處理串流回應的內部方法
+     * 逐行讀取 UTF-8 串流，遇到空行便送出事件，不等待上游結束。
+     *
+     * @throws IOException 讀取上游或寫入用戶端失敗時，由呼叫端判別斷線並結算用量
      */
     private void processStreamResponse(InputStream inputStream, ServerResponse.SseBuilder sseBuilder,
                                         SseParser sseParser, TokenExtractor tokenExtractor) throws IOException {
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(inputStream, StandardCharsets.UTF_8))) {
 
-            String line;
-            StringBuilder eventBuilder = new StringBuilder();
-            String currentEventType = null;
+            // 只有串流開頭的 BOM 是編碼標記，事件中的同一字元屬於資料。
+            String line = reader.readLine();
+            if (line != null && line.startsWith("\uFEFF")) {
+                line = line.substring(1);
+            }
 
-            while ((line = reader.readLine()) != null) {
+            String eventType = null;
+            StringBuilder data = new StringBuilder();
+            for (; line != null; line = reader.readLine()) {
                 if (line.isEmpty()) {
-                    // 空行表示事件結束，發送累積的事件
-                    if (eventBuilder.length() > 0) {
-                        String eventData = eventBuilder.toString();
-
-                        // 解析並提取 Token 用量
-                        String dataContent = sseParser.extractData(eventData);
-                        if (dataContent != null) {
-                            var streamEvent = sseParser.parse(dataContent);
-                            if (streamEvent != null) {
-                                tokenExtractor.processEvent(streamEvent);
-                            }
+                    // 每行都附加換行，因此空的 data 欄位也能和純註解區分。
+                    if (!data.isEmpty()) {
+                        data.setLength(data.length() - 1);
+                        String content = data.toString();
+                        tokenExtractor.processEvent(sseParser.parse(content));
+                        try { tokenExtractor.processAnthropicUsage(objectMapper.readTree(content)); }
+                        catch (Exception ignored) { }
+                        if (eventType != null && !eventType.isEmpty()) {
+                            sseBuilder.event(eventType);
                         }
-
-                        // 轉發原始事件給客戶端
-                        if (currentEventType != null && dataContent != null) {
-                            sseBuilder.event(currentEventType);
-                            sseBuilder.data(dataContent);
-                        } else if (dataContent != null) {
-                            sseBuilder.data(dataContent);
-                        }
-
-                        eventBuilder.setLength(0);
-                        currentEventType = null;
+                        sseBuilder.data(content);
+                        data.setLength(0);
                     }
+                    eventType = null;
                     continue;
                 }
 
-                if (line.startsWith("event:")) {
-                    currentEventType = line.substring(6).trim();
-                } else if (line.startsWith("data:")) {
-                    if (eventBuilder.length() > 0) {
-                        eventBuilder.append("\n");
+                String value = sseParser.extractData(line);
+                if (value != null) {
+                    data.append(value).append('\n');
+                } else {
+                    String name = sseParser.extractEventType(line);
+                    if (name != null) {
+                        eventType = name;
                     }
-                    eventBuilder.append(line);
                 }
             }
 
+            // 上游未以空行結束的最後一筆事件不完整，不能轉送或計入用量。
             sseBuilder.complete();
         }
     }
@@ -256,15 +255,11 @@ public class StreamingProxyHandler {
         UsageEventData eventData = tokenExtractor.buildUsageEventData(status, keyAlias, traceId, anthropicRequestId, subject);
         usageEventPublisher.publish(eventData);
 
-        // 記錄 Token 用量 - 用於監控和計費追蹤
-        log.info("Token usage: subject={}, inputTokens={}, outputTokens={}, model={}, latencyMs={}",
-            subject,
-            tokenExtractor.getInputTokens(),
-            tokenExtractor.getOutputTokens(),
-            tokenExtractor.getModel(),
-            tokenExtractor.getLatencyMs());
+        // 用量由事件承載，日誌只保留排查轉送問題所需的識別碼與耗時。
+        log.info("訊息處理結束 status={}, stream={}, keyAlias={}, traceId={}, latencyMs={}",
+            eventData.status(), eventData.stream(), keyAlias, traceId, eventData.latencyMs());
 
-        log.debug("Stream completed: keyAlias={}, traceId={}, anthropicRequestId={}, messageId={}",
+        log.debug("串流處理結束 keyAlias={}, traceId={}, anthropicRequestId={}, messageId={}",
             keyAlias, traceId, anthropicRequestId, tokenExtractor.getMessageId());
     }
 
@@ -278,22 +273,22 @@ public class StreamingProxyHandler {
                 return currentSpan.context().traceId();
             }
         } catch (Exception e) {
-            log.debug("Failed to get trace ID: {}", e.getMessage());
+            log.debug("無法取得追蹤識別碼 type={}", e.getClass().getSimpleName());
         }
         return null;
     }
 
     /**
-     * 檢查異常是否為客戶端斷開連接導致
+     * 檢查異常是否為用戶端斷開連接導致
      * <p>常見情況：
      * <ul>
-     *   <li>Broken pipe - 客戶端關閉連接後伺服器嘗試寫入</li>
-     *   <li>Connection reset - 客戶端強制重置連接</li>
-     *   <li>ClientAbortException - Tomcat 檢測到客戶端中斷</li>
+     *   <li>Broken pipe - 用戶端關閉連接後伺服器嘗試寫入</li>
+     *   <li>Connection reset - 用戶端強制重置連接</li>
+     *   <li>ClientAbortException - Tomcat 檢測到用戶端中斷</li>
      * </ul>
      *
      * @param e 要檢查的異常
-     * @return 如果是客戶端斷開導致的異常則返回 true
+     * @return 如果是用戶端斷開導致的異常則返回 true
      */
     private boolean isClientDisconnectedException(Throwable e) {
         if (e == null) {

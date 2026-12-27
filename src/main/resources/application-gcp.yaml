@@ -11,7 +11,7 @@
 # Secret Manager 整合:
 #   - 使用 sm@ 語法從 GCP Secret Manager 讀取機敏值
 #   - 語法: ${sm@secret-name} 或 ${sm@project-id/secret-name/version}
-#   - 參考: https://googlecloudplatform.github.io/spring-cloud-gcp/7.4.1/reference/html/index.html#secret-manager
+#   - 參考: https://googlecloudplatform.github.io/spring-cloud-gcp/9.0.0/reference/html/index.html#secret-manager
 #
 # 可觀測性說明 (OpenTelemetry Collector Sidecar):
 #   - Cloud Run 部署 OTel Collector 作為 Sidecar 容器
@@ -62,10 +62,7 @@ spring:
 # =============================================================================
 # 發送到 Sidecar Collector (localhost)，由 Collector 導出到 GCP 服務
 #
-# 路徑處理差異 (Spring Boot 3.5.x):
-#   - Tracing/Logging: 使用 OpenTelemetry SDK，會自動加 /v1/traces, /v1/logs
-#   - Metrics: 使用 Micrometer OtlpMeterRegistry，需要完整路徑 /v1/metrics
-#
+# 各訊號的端點需提供完整路徑，環境變數只指定 Collector 根網址。
 # 參考:
 #   - https://docs.spring.io/spring-boot/reference/actuator/metrics.html
 #   - https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/
@@ -79,13 +76,11 @@ management:
     tracing:
       export:
         otlp:
-          # OpenTelemetry SDK - 自動加 /v1/traces
-          endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318}
+          endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318}/v1/traces
     logging:
       export:
         otlp:
-          # OpenTelemetry SDK - 自動加 /v1/logs
-          endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318}
+          endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318}/v1/logs
   otlp:
     metrics:
       export:

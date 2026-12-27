@@ -35,6 +35,12 @@ public record AnthropicProperties(
     String baseUrl,
     List<ApiKeyConfig> keys
 ) {
+    /**
+     * 補上未指定的上游網址及金鑰清單。
+     *
+     * @param baseUrl 未指定或空白時使用 Anthropic 官方端點
+     * @param keys 未指定時使用空清單，讓健康檢查回報缺少金鑰
+     */
     public AnthropicProperties {
         if (baseUrl == null || baseUrl.isBlank()) {
             baseUrl = "https://api.anthropic.com";

@@ -31,6 +31,11 @@ public class OtlpReceiverConfig {
 
     private final OtlpHandler otlpHandler;
 
+    /**
+     * 設定用戶端的本機遙測端點。
+     *
+     * @param otlpHandler 接收並捨棄遙測批次的處理器
+     */
     public OtlpReceiverConfig(OtlpHandler otlpHandler) {
         this.otlpHandler = otlpHandler;
     }
@@ -38,11 +43,11 @@ public class OtlpReceiverConfig {
     /**
      * 遙測 stub 路由配置
      *
-     * @return RouterFunction
+     * @return 僅接受 POST 的公開遙測路由
      */
     @Bean
     public RouterFunction<ServerResponse> telemetryStubRoutes() {
-        log.info("Configuring telemetry stub route: /api/event_logging/batch");
+        log.info("設定本機遙測接收路由 path=/api/event_logging/batch");
         return RouterFunctions.route()
             .POST("/api/event_logging/batch", otlpHandler::handleEventLoggingBatch)
             .build();

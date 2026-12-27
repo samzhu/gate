@@ -15,7 +15,7 @@ import io.github.samzhu.gate.service.ApiKeySelection;
 /**
  * API Key 注入過濾器
  *
- * <p>實作 Spring Cloud Gateway Server MVC 的請求過濾，執行：
+ * <p>僅在路由明確套用此函式時才會修改請求。目前兩條訊息路由由處理器自行建立上游請求。此函式會執行：
  * <ul>
  *   <li>移除原始 {@code Authorization} Header（JWT Token）</li>
  *   <li>透過 Round Robin 取得 Anthropic API Key 並注入 {@code x-api-key} Header</li>
@@ -28,7 +28,7 @@ import io.github.samzhu.gate.service.ApiKeySelection;
  * <ul>
  *   <li>{@code gateway.subject} - 用戶識別碼（JWT sub claim）</li>
  *   <li>{@code gateway.requestId} - 請求唯一識別碼（UUID）</li>
- *   <li>{@code gateway.keyAlias} - 使用的 API Key 別名</li>
+ *   <li>{@code gateway.keyAlias} - 使用的 金鑰別名</li>
  * </ul>
  *
  * @see ApiKeyRotationService
@@ -42,23 +42,38 @@ public class ApiKeyInjectionFilter implements Function<ServerRequest, ServerRequ
     private static final String ANTHROPIC_API_KEY_HEADER = "x-api-key";
     private static final String ANTHROPIC_VERSION_HEADER = "anthropic-version";
     private static final String ANTHROPIC_VERSION = "2023-06-01";
+    /** 已驗證使用者的識別碼所使用的請求屬性名稱。 */
     public static final String SUBJECT_ATTRIBUTE = "gateway.subject";
+    /** 這次請求產生的識別碼所使用的請求屬性名稱。 */
     public static final String REQUEST_ID_ATTRIBUTE = "gateway.requestId";
+    /** 上游金鑰別名所使用的請求屬性名稱。 */
     public static final String KEY_ALIAS_ATTRIBUTE = "gateway.keyAlias";
 
     private final ApiKeyRotationService apiKeyRotationService;
 
+    /**
+     * 建立可套用到函式路由的金鑰過濾器。
+     *
+     * @param apiKeyRotationService 選取上游金鑰的服務
+     */
     public ApiKeyInjectionFilter(ApiKeyRotationService apiKeyRotationService) {
         this.apiKeyRotationService = apiKeyRotationService;
     }
 
+    /**
+     * 複製請求，移除用戶端身分標頭，寫入上游金鑰與版本。
+     *
+     * @param request 已通過身分驗證的請求
+     * @return 帶有本次金鑰別名及追蹤屬性的請求副本
+     * @throws IllegalStateException 未設定上游金鑰時
+     */
     @Override
     public ServerRequest apply(ServerRequest request) {
-        // 取得下一個 API Key 及其 alias
+        // 輪替一次即可同時取得上游憑證與可記錄的別名。
         ApiKeySelection selection = apiKeyRotationService.getNextApiKey();
 
         if (selection == null) {
-            log.error("No API key available");
+            log.error("沒有可用的上游金鑰");
             throw new IllegalStateException("No Anthropic API key configured");
         }
 
@@ -66,8 +81,8 @@ public class ApiKeyInjectionFilter implements Function<ServerRequest, ServerRequ
         String subject = extractSubject();
         String requestId = java.util.UUID.randomUUID().toString();
 
-        log.debug("Processing request: subject={}, requestId={}, keyAlias={}",
-            subject, requestId, selection.alias());
+        log.debug("已選取上游金鑰 requestId={}, keyAlias={}",
+            requestId, selection.alias());
 
         // 建立新的請求，移除 Authorization 並加入 x-api-key
         return ServerRequest.from(request)
@@ -92,7 +107,7 @@ public class ApiKeyInjectionFilter implements Function<ServerRequest, ServerRequ
                 return jwt.getSubject();
             }
         } catch (Exception e) {
-            log.warn("Failed to extract subject from JWT: {}", e.getMessage());
+            log.warn("無法從 JWT 取得使用者識別碼 type={}", e.getClass().getSimpleName());
         }
         return "anonymous";
     }

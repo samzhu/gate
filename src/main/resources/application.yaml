@@ -23,6 +23,8 @@ spring:
         jwt:
           # 預設值供 AOT 編譯使用，執行時由各環境提供 gate-jwt-jwk-set-uri 屬性覆蓋
           jwk-set-uri: ${gate-jwt-jwk-set-uri:https://placeholder.example.com/.well-known/jwks.json}
+          # 與 gate-cli 共用 OAuth client ID，JWT 的 aud 必須包含此值。
+          audiences: ${GATE_OAUTH_CLIENT_ID:}
   profiles:
     # 預設 profiles（可被 spring.profiles.active 覆蓋）
     # 本地開發: 自動使用 local,dev
@@ -44,6 +46,11 @@ spring:
         usageEvent-out-0:
           destination: llm-gateway-usage
           content-type: application/json
+openai:
+  api:
+    api-key: ${OPENAI_API_KEY:}
+    key-alias: ${OPENAI_KEY_ALIAS:openai-primary}
+    base-url: ${OPENAI_API_BASE_URL:https://api.openai.com}
 
 # =============================================================================
 # 伺服器配置
@@ -81,7 +88,11 @@ server:
 # =============================================================================
 # RestClient / HTTP Client 配置
 # =============================================================================
-spring.http.client:
+spring.http.clients:
+  # 原生映像自動選用 Reactor Netty 時會等上游結束才送出 SSE。
+  # 固定與 JVM 驗收相同的用戶端，維持逐筆轉送與 429 重試行為。
+  imperative:
+    factory: http-components
   # 連線超時：建立 TCP 連線的最大等待時間
   connect-timeout: 10s
   # 讀取超時：等待回應資料的最大時間
@@ -130,7 +141,7 @@ management:
       enabled: true
     readinessstate:
       enabled: true
-  # OpenTelemetry 配置 (Spring Boot 3.5)
+  # OpenTelemetry 配置
   # 取樣率由環境 profile 控制 (lab=1.0, prod=0.1)
   # 本地開發: Docker Compose 自動偵測 grafana-lgtm 容器並配置 OTLP 端點
   # 部署環境: 設定業界標準環境變數 OTEL_EXPORTER_OTLP_ENDPOINT
@@ -138,7 +149,7 @@ management:
     sampling:
       probability: 1.0
   # 啟用 @Observed 等 Micrometer 註解支援
-  # 需要 spring-boot-starter-aop 在 classpath
+  # 需要 spring-boot-starter-aspectj 在 classpath
   # 參考: https://docs.spring.io/spring-boot/reference/actuator/observability.html
   observations:
     annotations:

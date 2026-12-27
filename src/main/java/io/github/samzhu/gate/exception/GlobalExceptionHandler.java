@@ -15,8 +15,9 @@ import io.github.samzhu.gate.model.GatewayError;
 /**
  * 全域異常處理器
  *
- * <p>統一處理閘道異常並返回 Anthropic API 相容的錯誤格式，
- * 確保 Claude Code CLI 和其他客戶端能正確解析錯誤。
+ * <p>處理進入 MVC 例外解析流程的錯誤。安全過濾器提前拒絕的請求由 Spring Security 回應。
+ * 此處回傳與 Anthropic API 相容的錯誤格式，
+ * 確保 Claude Code CLI 和其他用戶端能正確解析錯誤。
  *
  * <p>處理的異常類型：
  * <ul>
@@ -32,47 +33,62 @@ import io.github.samzhu.gate.model.GatewayError;
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
+    /** 建立無狀態的 MVC 例外處理器，供各請求共用。 */
+    public GlobalExceptionHandler() {}
+
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
     /**
-     * 處理認證異常
+     * 處理認證異常。
+     *
+     * @param e 由 MVC 交付的例外
+     * @return 401 與身分驗證錯誤
      */
     @ExceptionHandler(AuthenticationException.class)
     public ResponseEntity<GatewayError> handleAuthenticationException(AuthenticationException e) {
-        log.warn("Authentication failed: {}", e.getMessage());
+        log.warn("身分驗證失敗 type={}", e.getClass().getSimpleName());
         return ResponseEntity
             .status(HttpStatus.UNAUTHORIZED)
             .body(GatewayError.authenticationError("Invalid or expired access token"));
     }
 
     /**
-     * 處理授權異常
+     * 處理授權異常。
+     *
+     * @param e 由 MVC 交付的例外
+     * @return 403 與權限錯誤
      */
     @ExceptionHandler(AccessDeniedException.class)
     public ResponseEntity<GatewayError> handleAccessDeniedException(AccessDeniedException e) {
-        log.warn("Access denied: {}", e.getMessage());
+        log.warn("存取遭拒 type={}", e.getClass().getSimpleName());
         return ResponseEntity
             .status(HttpStatus.FORBIDDEN)
             .body(GatewayError.permissionError("Access denied"));
     }
 
     /**
-     * 處理 Circuit Breaker 開路異常
+     * 處理 Circuit Breaker 開路異常。
+     *
+     * @param e 由 MVC 交付的例外
+     * @return 503 與暫時無法服務的提示
      */
     @ExceptionHandler(CallNotPermittedException.class)
     public ResponseEntity<GatewayError> handleCircuitBreakerOpen(CallNotPermittedException e) {
-        log.warn("Circuit breaker open: {}", e.getMessage());
+        log.warn("斷路器已開啟，暫停呼叫上游 type={}", e.getClass().getSimpleName());
         return ResponseEntity
             .status(HttpStatus.SERVICE_UNAVAILABLE)
             .body(GatewayError.overloadedError("LLM service is temporarily unavailable. Please retry later."));
     }
 
     /**
-     * 處理無 API Key 異常
+     * 處理服務狀態異常。
+     *
+     * @param e 由 MVC 交付的例外
+     * @return 金鑰設定異常時為 503，其他狀態異常為 500
      */
     @ExceptionHandler(IllegalStateException.class)
     public ResponseEntity<GatewayError> handleIllegalStateException(IllegalStateException e) {
-        log.error("Illegal state: {}", e.getMessage());
+        log.error("服務狀態異常 type={}", e.getClass().getSimpleName());
         if (e.getMessage() != null && e.getMessage().contains("API key")) {
             return ResponseEntity
                 .status(HttpStatus.SERVICE_UNAVAILABLE)
@@ -84,11 +100,14 @@ public class GlobalExceptionHandler {
     }
 
     /**
-     * 處理其他未預期異常
+     * 處理其他未預期異常。
+     *
+     * @param e 由 MVC 交付的例外
+     * @return 500 與不含內部例外資訊的通用錯誤
      */
     @ExceptionHandler(Exception.class)
     public ResponseEntity<GatewayError> handleGenericException(Exception e) {
-        log.error("Unexpected error: {}", e.getMessage(), e);
+        log.error("處理請求時發生未預期錯誤 type={}", e.getClass().getSimpleName());
         return ResponseEntity
             .status(HttpStatus.INTERNAL_SERVER_ERROR)
             .body(GatewayError.apiError("Internal server error"));

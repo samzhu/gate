@@ -15,10 +15,11 @@ import org.springframework.web.servlet.function.RouterFunctions;
 import org.springframework.web.servlet.function.ServerRequest;
 import org.springframework.web.servlet.function.ServerResponse;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import io.github.samzhu.gate.handler.NonStreamingProxyHandler;
+import io.github.samzhu.gate.handler.OpenAiResponsesHandler;
 import io.github.samzhu.gate.handler.SimpleProxyHandler;
 import io.github.samzhu.gate.handler.StreamingProxyHandler;
 import io.github.samzhu.gate.service.ApiKeyRotationService;
@@ -63,42 +64,85 @@ public class GatewayConfig {
     private final NonStreamingProxyHandler nonStreamingProxyHandler;
     private final SimpleProxyHandler simpleProxyHandler;
     private final ObjectMapper objectMapper;
+    private final OpenAiResponsesHandler openAiResponsesHandler;
+    private final OpenAiProperties openAiProperties;
 
+    /**
+     * 建立訊息路由。三種轉送方式共用同一個金鑰輪替順序。
+     *
+     * @param apiKeyRotationService 選取本次請求使用的上游金鑰
+     * @param streamingProxyHandler 逐筆回傳 SSE 事件
+     * @param nonStreamingProxyHandler 轉送完整 JSON 回應
+     * @param simpleProxyHandler 處理不發布用量的 Token 計算請求
+     * @param objectMapper 只讀取分流欄位，原始請求本文另行轉送
+     */
     public GatewayConfig(
             ApiKeyRotationService apiKeyRotationService,
             StreamingProxyHandler streamingProxyHandler,
             NonStreamingProxyHandler nonStreamingProxyHandler,
             SimpleProxyHandler simpleProxyHandler,
-            ObjectMapper objectMapper) {
+            ObjectMapper objectMapper,
+            OpenAiResponsesHandler openAiResponsesHandler,
+            OpenAiProperties openAiProperties) {
         this.apiKeyRotationService = apiKeyRotationService;
         this.streamingProxyHandler = streamingProxyHandler;
         this.nonStreamingProxyHandler = nonStreamingProxyHandler;
         this.simpleProxyHandler = simpleProxyHandler;
         this.objectMapper = objectMapper;
-    }
-
-    @Bean
-    public RouterFunction<ServerResponse> messagesRoute() {
-        // 注意：更具體的路徑必須先註冊，確保 /v1/messages/count_tokens
-        // 在 /v1/messages 之前被匹配
-        return RouterFunctions.route()
-            .POST("/v1/messages/count_tokens", this::handleCountTokens)
-            .POST("/v1/messages", this::handleMessages)
-            .build();
+        this.openAiResponsesHandler = openAiResponsesHandler;
+        this.openAiProperties = openAiProperties;
     }
 
     /**
-     * 處理 /v1/messages 請求
+     * 註冊兩條需要 JWT 的 POST 路由，由 Spring Security 先驗證身分。
+     *
+     * @return 計算 Token 與建立訊息的路由
+     */
+    @Bean
+    public RouterFunction<ServerResponse> messagesRoute() {
+        // 計算 Token 使用獨立處理器，即使本文含有 stream 也不進入訊息串流。
+        var builder = RouterFunctions.route()
+            .POST("/v1/messages/count_tokens", this::handleCountTokens)
+            .POST("/v1/messages", this::handleMessages);
+        if (openAiProperties.isConfigured()) {
+            builder.POST("/v1/responses", this::handleResponses);
+        }
+        return builder.build();
+    }
+
+    /**
+     * 處理需要 Gate Access Token 的 Responses API 請求。
+     * @param request 已由 Spring Security 驗證的請求
+     * @return 固定 OpenAI 上游的 JSON 或 SSE 回應
+     */
+    private ServerResponse handleResponses(ServerRequest request) throws Exception {
+        String body = request.body(String.class);
+        boolean stream;
+        try {
+            JsonNode root = objectMapper.readTree(body);
+            stream = root != null && root.has("stream") && root.get("stream").asBoolean(false);
+        } catch (Exception e) {
+            return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
+                .body("{\"error\":{\"type\":\"invalid_request_error\"}}");
+        }
+        return openAiResponsesHandler.handle(body, getSubjectFromRequest(request), stream);
+    }
+
+    /**
+     * 處理 {@code POST /v1/messages}，依 {@code stream} 選擇處理器。
+     *
+     * @param request 已驗證的 JSON 請求，只轉送本文和選定的 Anthropic 標頭
+     * @return JSON 或 SSE 回應，未設定金鑰時直接回傳 500
      */
     private ServerResponse handleMessages(ServerRequest request) {
         try {
-            // 讀取請求體
+            // 讀取請求本文
             String requestBody = request.body(String.class);
 
             // 取得 API Key
             ApiKeySelection selection = apiKeyRotationService.getNextApiKey();
             if (selection == null) {
-                log.error("No API key available");
+                log.error("沒有可用的上游金鑰");
                 return ServerResponse.status(500)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body("{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"No Anthropic API key configured\"}}");
@@ -109,14 +153,14 @@ public class GatewayConfig {
             String keyAlias = selection.alias();
             String apiKey = selection.key();
 
-            // 提取所有 anthropic-* headers（用於 Beta 功能、版本控制等）
+            // 提取帶有 anthropic-* 前綴的標頭（用於 Beta 功能、版本控制等）
             Map<String, String> anthropicHeaders = extractAnthropicHeaders(request);
 
-            // 判斷是否為串流請求
+            // 只讀取分流欄位，保留原始本文中的未知欄位、空白與 null。
             boolean isStreaming = isStreamingRequest(requestBody);
 
-            log.debug("Routing request: subject={}, keyAlias={}, streaming={}, anthropicHeaders={}",
-                subject, keyAlias, isStreaming, anthropicHeaders.keySet());
+            log.debug("轉送訊息 keyAlias={}, streaming={}, anthropicHeaderCount={}",
+                keyAlias, isStreaming, anthropicHeaders.size());
 
             if (isStreaming) {
                 // 串流請求 - 使用 ServerResponse.sse()
@@ -128,7 +172,7 @@ public class GatewayConfig {
                     requestBody, apiKey, subject, keyAlias, anthropicHeaders);
             }
         } catch (Exception e) {
-            log.error("Error handling messages request: {}", e.getMessage(), e);
+            log.error("訊息請求處理失敗 type={}", e.getClass().getSimpleName());
             return ServerResponse.status(500)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body("{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"" +
@@ -139,7 +183,10 @@ public class GatewayConfig {
     /**
      * 處理 /v1/messages/count_tokens 請求
      *
-     * <p>Token 計算 API，用於計算 Message 的 Token 數量，不會產生實際的 API 呼叫費用。
+     * <p>只轉送原始請求本文與選定的 Anthropic 標頭，不發布用量事件。
+     *
+     * @param request 已驗證的 Token 計算請求
+     * @return 上游 JSON 回應，未設定金鑰時直接回傳 500
      */
     private ServerResponse handleCountTokens(ServerRequest request) {
         try {
@@ -147,17 +194,17 @@ public class GatewayConfig {
 
             ApiKeySelection selection = apiKeyRotationService.getNextApiKey();
             if (selection == null) {
-                log.error("No API key available for count_tokens");
+                log.error("無法計算 Token，尚未設定上游金鑰");
                 return ServerResponse.status(500)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body("{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"No Anthropic API key configured\"}}");
             }
 
-            // 提取所有 anthropic-* headers
+            // 提取帶有 anthropic-* 前綴的標頭
             Map<String, String> anthropicHeaders = extractAnthropicHeaders(request);
 
-            log.debug("Routing count_tokens request: keyAlias={}, anthropicHeaders={}",
-                selection.alias(), anthropicHeaders.keySet());
+            log.debug("轉送 Token 計算請求 keyAlias={}, anthropicHeaderCount={}",
+                selection.alias(), anthropicHeaders.size());
 
             return simpleProxyHandler.proxyRequest(
                 "/v1/messages/count_tokens",
@@ -167,7 +214,7 @@ public class GatewayConfig {
                 anthropicHeaders
             );
         } catch (Exception e) {
-            log.error("Error handling count_tokens request: {}", e.getMessage(), e);
+            log.error("Token 計算請求處理失敗 type={}", e.getClass().getSimpleName());
             return ServerResponse.status(500)
                 .contentType(MediaType.APPLICATION_JSON)
                 .body("{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"" +
@@ -189,13 +236,13 @@ public class GatewayConfig {
                 }
             }
         } catch (Exception e) {
-            log.debug("Failed to get subject from JWT: {}", e.getMessage());
+            log.debug("無法從 JWT 取得使用者識別碼 type={}", e.getClass().getSimpleName());
         }
         return "anonymous";
     }
 
     /**
-     * 判斷請求是否為串流模式
+     * 使用 Jackson 的布林轉換判斷串流模式。欄位缺漏或解析失敗時走 JSON 路徑。
      */
     private boolean isStreamingRequest(String requestBody) {
         try {
@@ -204,15 +251,15 @@ public class GatewayConfig {
                 return root.get("stream").asBoolean(false);
             }
         } catch (Exception e) {
-            log.warn("Failed to parse request body for stream detection: {}", e.getMessage());
+            log.warn("無法判斷串流模式，改以 JSON 轉送 type={}", e.getClass().getSimpleName());
         }
         return false;
     }
 
     /**
-     * 從請求中提取所有 anthropic-* headers
+     * 從請求中提取帶有 anthropic-* 前綴的標頭
      *
-     * <p>透明轉發所有 Anthropic 相關 headers，支援：
+     * <p>透明轉發所有 Anthropic 相關標頭，支援：
      * <ul>
      *   <li>{@code anthropic-version} - API 版本</li>
      *   <li>{@code anthropic-beta} - Beta 功能（如 context_management）</li>
@@ -225,7 +272,7 @@ public class GatewayConfig {
         Map<String, String> anthropicHeaders = new HashMap<>();
         HttpHeaders headers = request.headers().asHttpHeaders();
 
-        for (String headerName : headers.keySet()) {
+        for (String headerName : headers.headerNames()) {
             if (headerName.toLowerCase().startsWith(ANTHROPIC_HEADER_PREFIX)) {
                 String value = headers.getFirst(headerName);
                 if (value != null && !value.isBlank()) {

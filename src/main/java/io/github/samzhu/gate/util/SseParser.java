@@ -3,7 +3,7 @@ package io.github.samzhu.gate.util;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 
 import io.github.samzhu.gate.model.StreamEvent;
 
@@ -36,14 +36,19 @@ public class SseParser {
 
     private final ObjectMapper objectMapper;
 
+    /**
+     * 建立串流資料解析器。
+     *
+     * @param objectMapper 由應用程式提供的 JSON 解析器
+     */
     public SseParser(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
     }
 
     /**
-     * 解析 SSE data 行內容為 StreamEvent
+     * 將已接合的 SSE 資料解析成用量事件，無法解析時仍可轉送原文。
      *
-     * @param dataLine SSE data 行（不含 "data: " 前綴）
+     * @param dataLine SSE 事件資料（已移除每行的欄位前綴）
      * @return StreamEvent，解析失敗返回 null
      */
     public StreamEvent parse(String dataLine) {
@@ -54,34 +59,40 @@ public class SseParser {
         try {
             return objectMapper.readValue(dataLine, StreamEvent.class);
         } catch (Exception e) {
-            log.debug("Failed to parse SSE data: {}", dataLine, e);
+            log.debug("無法解析串流用量，仍會轉送事件 type={}", e.getClass().getSimpleName());
             return null;
         }
     }
 
     /**
-     * 從 SSE 行提取 data 內容
+     * 取出單行資料，保留空字串以區分空資料與無關欄位。
      *
-     * @param line SSE 行
-     * @return data 內容，非 data 行返回 null
+     * @param line 已移除行尾的 SSE 欄位
+     * @return 資料內容，其他欄位回傳 {@code null}
      */
     public String extractData(String line) {
-        if (line != null && line.startsWith("data: ")) {
-            return line.substring(6);
-        }
-        return null;
+        return fieldValue(line, "data");
     }
 
     /**
-     * 從 SSE 行提取 event 類型
+     * 取出事件名稱，保留名稱中有意義的空白。
      *
-     * @param line SSE 行
-     * @return event 類型，非 event 行返回 null
+     * @param line 已移除行尾的 SSE 欄位
+     * @return 事件名稱，其他欄位回傳 {@code null}
      */
     public String extractEventType(String line) {
-        if (line != null && line.startsWith("event: ")) {
-            return line.substring(7);
+        return fieldValue(line, "event");
+    }
+
+    // SSE 允許省略冒號或冒號後的空格。只移除第一個空格，以免改寫資料。
+    private String fieldValue(String line, String field) {
+        if (field.equals(line)) {
+            return "";
         }
-        return null;
+        if (line == null || !line.startsWith(field + ":")) {
+            return null;
+        }
+        int start = field.length() + 1;
+        return line.substring(line.startsWith(" ", start) ? start + 1 : start);
     }
 }

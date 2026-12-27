@@ -13,12 +13,13 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.servlet.function.ServerResponse;
 
 import io.micrometer.tracing.Tracer;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import io.github.samzhu.gate.config.AnthropicProperties;
 import io.github.samzhu.gate.model.UsageEventData;
 import io.github.samzhu.gate.service.UsageEventPublisher;
+import io.github.samzhu.gate.util.ProviderUsageMapper;
 
 /**
  * 非串流代理處理器
@@ -53,15 +54,12 @@ public class NonStreamingProxyHandler {
     private final Tracer tracer;
 
     /**
-     * 建構子
-     *
-     * <p>重要：使用 Spring 自動配置的 {@code RestClient.Builder} 來建立 {@code RestClient}，
-     * 這樣才能自動啟用 Tracing 功能（Trace Context 傳播、子 Span 建立）。
+     * 使用 Spring 提供的 HTTP 用戶端建立器，讓上游呼叫沿用目前的追蹤資訊。
      *
      * @param anthropicProperties Anthropic API 配置
      * @param usageEventPublisher 用量事件發布器
      * @param objectMapper JSON 物件映射器
-     * @param restClientBuilder Spring 自動配置的 RestClient.Builder（已包含 Tracing instrumentation）
+     * @param restClientBuilder Spring 自動配置的 RestClient.Builder（已包含 追蹤功能）
      * @param tracer Micrometer Tracer
      * @see <a href="https://docs.spring.io/spring-boot/reference/actuator/tracing.html">Spring Boot Tracing</a>
      */
@@ -83,12 +81,12 @@ public class NonStreamingProxyHandler {
     /**
      * 處理非串流請求
      *
-     * @param requestBody      請求體
+     * @param requestBody      請求本文
      * @param apiKey           Anthropic API Key
      * @param subject          用戶識別碼
-     * @param keyAlias         API Key 別名
-     * @param anthropicHeaders 所有 anthropic-* headers（透明轉發）
-     * @return ServerResponse
+     * @param keyAlias         金鑰別名
+     * @param anthropicHeaders 用戶端的 anthropic-* 標頭，僅轉送首值非空白的欄位
+     * @return 上游狀態碼及 JSON 本文，轉送失敗時回傳 502
      */
     public ServerResponse handleNonStreaming(String requestBody, String apiKey, String subject,
                                               String keyAlias, Map<String, String> anthropicHeaders) {
@@ -102,50 +100,52 @@ public class NonStreamingProxyHandler {
                 .contentType(MediaType.APPLICATION_JSON)
                 .header("x-api-key", apiKey);
 
-            // 設定預設 anthropic-version（如果客戶端沒有提供）
+            // 設定預設 anthropic-version（如果用戶端沒有提供）
             if (!anthropicHeaders.containsKey("anthropic-version")) {
                 requestSpec.header("anthropic-version", "2023-06-01");
             }
 
-            // 透明轉發所有 anthropic-* headers
+            // 透明轉發帶有 anthropic-* 前綴的標頭
             for (Map.Entry<String, String> entry : anthropicHeaders.entrySet()) {
                 requestSpec.header(entry.getKey(), entry.getValue());
             }
 
             // 使用 exchange() 方法來取得完整的回應資訊
-            // exchange() 會自動傳播 Trace Context 並建立子 Span
+            // 使用已配置追蹤的 RestClient，讓上游呼叫沿用入口請求的追蹤識別碼。
             return requestSpec.body(requestBody)
                 .exchange((request, response) -> {
                     String responseBody = new String(response.getBody().readAllBytes());
                     HttpStatusCode statusCode = response.getStatusCode();
 
-                    // 從回應 header 提取 Anthropic request-id
+                    // 從回應標頭取得 Anthropic request-id
                     String anthropicRequestId = response.getHeaders().getFirst("request-id");
 
                     String status = "success";
                     if (!statusCode.is2xxSuccessful()) {
-                        log.error("Upstream error: status={}, body={}, anthropicRequestId={}",
-                            statusCode.value(), responseBody, anthropicRequestId);
+                        log.warn("Anthropic 上游回傳非成功狀態 status={}, requestIdPresent={}",
+                            statusCode.value(), anthropicRequestId != null);
                         status = "error";
                     }
 
                     // 解析回應並提取用量資訊
-                    UsageEventData eventData = parseUsageFromResponse(
-                        responseBody, startTime, status, keyAlias, traceId, anthropicRequestId, subject);
+                    UsageEventData eventData;
+                    try {
+                        eventData = ProviderUsageMapper.anthropic(objectMapper.readTree(responseBody), subject,
+                            false, status, System.currentTimeMillis() - startTime, traceId, keyAlias,
+                            anthropicRequestId, objectMapper);
+                    } catch (Exception parseFailure) {
+                        eventData = emptyEvent(subject, false, status, startTime, keyAlias, traceId, anthropicRequestId);
+                    }
+                    if (statusCode.value() != 429) {
+                        usageEventPublisher.publish(eventData);
+                    }
 
-                    // 發送用量事件
-                    usageEventPublisher.publish(eventData);
+                    // 用量由事件承載，日誌只保留排查轉送問題所需的識別碼與耗時。
+                    log.info("訊息處理結束 status={}, stream={}, keyAlias={}, traceId={}, latencyMs={}",
+                        eventData.status(), eventData.stream(), keyAlias, traceId, eventData.latencyMs());
 
-                    // 記錄 Token 用量 - 用於監控和計費追蹤
-                    log.info("Token usage: subject={}, inputTokens={}, outputTokens={}, model={}, latencyMs={}",
-                        subject,
-                        eventData.inputTokens(),
-                        eventData.outputTokens(),
-                        eventData.model(),
-                        eventData.latencyMs());
-
-                    log.debug("Non-streaming completed: keyAlias={}, traceId={}, anthropicRequestId={}, messageId={}",
-                        keyAlias, traceId, anthropicRequestId, eventData.messageId());
+                    log.debug("非串流處理結束 keyAlias={}, traceId={}, requestId={}, responseId={}",
+                        keyAlias, traceId, anthropicRequestId, eventData.responseId());
 
                     return ServerResponse.status(HttpStatus.valueOf(statusCode.value()))
                         .contentType(MediaType.APPLICATION_JSON)
@@ -153,7 +153,7 @@ public class NonStreamingProxyHandler {
                 });
 
         } catch (Exception e) {
-            log.error("Unexpected error during non-streaming request: {}", e.getMessage(), e);
+            log.error("非串流請求轉送失敗 type={}", e.getClass().getSimpleName());
             return buildErrorResponse(e.getMessage(), startTime, keyAlias, traceId, subject);
         }
     }
@@ -161,87 +161,23 @@ public class NonStreamingProxyHandler {
     /**
      * 從回應中解析用量資訊
      */
-    private UsageEventData parseUsageFromResponse(String responseBody, long startTime,
-                                                   String status, String keyAlias, String traceId,
-                                                   String anthropicRequestId, String userId) {
-        UsageEventData.Builder builder = UsageEventData.builder()
-            .userId(userId)
-            .eventTime(Instant.now())
-            .latencyMs(System.currentTimeMillis() - startTime)
-            .stream(false)
-            .status(status)
-            .keyAlias(keyAlias)
-            .traceId(traceId)
-            .anthropicRequestId(anthropicRequestId);
-
-        try {
-            JsonNode root = objectMapper.readTree(responseBody);
-
-            // 提取 model
-            if (root.has("model")) {
-                builder.model(root.get("model").asText());
-            }
-
-            // 提取 message id
-            if (root.has("id")) {
-                builder.messageId(root.get("id").asText());
-            }
-
-            // 提取 stop_reason
-            if (root.has("stop_reason") && !root.get("stop_reason").isNull()) {
-                builder.stopReason(root.get("stop_reason").asText());
-            }
-
-            // 提取 usage
-            if (root.has("usage")) {
-                JsonNode usage = root.get("usage");
-
-                if (usage.has("input_tokens")) {
-                    builder.inputTokens(usage.get("input_tokens").asInt());
-                }
-                if (usage.has("output_tokens")) {
-                    builder.outputTokens(usage.get("output_tokens").asInt());
-                }
-                if (usage.has("cache_creation_input_tokens")) {
-                    builder.cacheCreationTokens(usage.get("cache_creation_input_tokens").asInt());
-                }
-                if (usage.has("cache_read_input_tokens")) {
-                    builder.cacheReadTokens(usage.get("cache_read_input_tokens").asInt());
-                }
-            }
-
-            // 提取錯誤類型 (如果是錯誤回應)
-            if (root.has("error")) {
-                JsonNode error = root.get("error");
-                if (error.has("type")) {
-                    builder.errorType(error.get("type").asText());
-                }
-            }
-
-        } catch (Exception e) {
-            log.warn("Failed to parse usage from response: {}", e.getMessage());
-        }
-
-        return builder.build();
+    private UsageEventData emptyEvent(String userId, boolean stream, String status, long startTime,
+            String keyAlias, String traceId, String requestId) {
+        return new UsageEventData(userId, Instant.now(), null, stream, status,
+            System.currentTimeMillis() - startTime, traceId, keyAlias, null, null,
+            "anthropic", null, requestId, null, null, null, null, null, null);
     }
 
     /**
-     * 建立錯誤回應
+     * 為轉送失敗發布一筆錯誤事件，再回傳 HTTP 502 與相容的 JSON 錯誤格式。
      */
     private ServerResponse buildErrorResponse(String message, long startTime,
                                                String keyAlias, String traceId,
                                                String subject) {
         // 發送錯誤用量事件
-        UsageEventData eventData = UsageEventData.builder()
-            .userId(subject)
-            .eventTime(Instant.now())
-            .latencyMs(System.currentTimeMillis() - startTime)
-            .stream(false)
-            .status("error")
-            .errorType("gateway_error")
-            .keyAlias(keyAlias)
-            .traceId(traceId)
-            .build();
+        UsageEventData eventData = new UsageEventData(subject, Instant.now(), null, false, "error",
+            System.currentTimeMillis() - startTime, traceId, keyAlias, "gateway_error", null,
+            "anthropic", null, null, null, null, null, null, null, null);
 
         usageEventPublisher.publish(eventData);
 
@@ -265,7 +201,7 @@ public class NonStreamingProxyHandler {
                 return currentSpan.context().traceId();
             }
         } catch (Exception e) {
-            log.debug("Failed to get trace ID: {}", e.getMessage());
+            log.debug("無法取得追蹤識別碼 type={}", e.getClass().getSimpleName());
         }
         return null;
     }

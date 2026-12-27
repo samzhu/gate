@@ -25,6 +25,12 @@ import com.fasterxml.jackson.annotation.JsonProperty;
  *   <li>cache_read_input_tokens - 從 {@code message_start.message.usage}</li>
  * </ul>
  *
+ * @param type 上游資料中的事件類型
+ * @param message 訊息開始時的詳細資料
+ * @param delta 本次更新的內容或結束原因
+ * @param usage 訊息更新時的累計用量
+ * @param index 內容區塊序號
+ * @param contentBlock 區塊開始時的內容
  * @see io.github.samzhu.gate.util.SseParser
  * @see io.github.samzhu.gate.util.TokenExtractor
  * @see <a href="https://platform.claude.com/docs/en/build-with-claude/streaming">Claude Streaming</a>
@@ -39,6 +45,16 @@ public record StreamEvent(
     @JsonProperty("content_block")
     ContentBlock contentBlock
 ) {
+    /**
+     * 開始事件中的訊息資訊。
+     *
+     * @param id 訊息識別碼
+     * @param type 訊息類型
+     * @param role 訊息角色
+     * @param model 模型名稱
+     * @param stopReason 結束原因，開始時通常為空
+     * @param usage 初始用量與快取用量
+     */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record Message(
         String id,
@@ -50,6 +66,13 @@ public record StreamEvent(
         Usage usage
     ) {}
 
+    /**
+     * 上游推送的局部更新。
+     *
+     * @param type 更新類型
+     * @param text 新增的文字，不應寫入日誌
+     * @param stopReason 模型停止產生內容的原因
+     */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record Delta(
         String type,
@@ -58,6 +81,14 @@ public record StreamEvent(
         String stopReason
     ) {}
 
+    /**
+     * 上游回報的用量，未回報的欄位可為空。
+     *
+     * @param inputTokens 輸入用量
+     * @param outputTokens 累計輸出用量
+     * @param cacheCreationInputTokens 建立快取的用量
+     * @param cacheReadInputTokens 讀取快取的用量
+     */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record Usage(
         @JsonProperty("input_tokens")
@@ -70,6 +101,12 @@ public record StreamEvent(
         Integer cacheReadInputTokens
     ) {}
 
+    /**
+     * 串流中的單一內容區塊。
+     *
+     * @param type 區塊類型
+     * @param text 區塊文字，不應寫入日誌
+     */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record ContentBlock(
         String type,
@@ -78,6 +115,8 @@ public record StreamEvent(
 
     /**
      * 是否為 message_start 事件
+     *
+     * @return 訊息開始事件回傳 true
      */
     public boolean isMessageStart() {
         return "message_start".equals(type);
@@ -85,6 +124,8 @@ public record StreamEvent(
 
     /**
      * 是否為 message_delta 事件
+     *
+     * @return 訊息更新事件回傳 true
      */
     public boolean isMessageDelta() {
         return "message_delta".equals(type);
@@ -92,6 +133,8 @@ public record StreamEvent(
 
     /**
      * 是否為 message_stop 事件
+     *
+     * @return 訊息結束事件回傳 true
      */
     public boolean isMessageStop() {
         return "message_stop".equals(type);
@@ -99,6 +142,8 @@ public record StreamEvent(
 
     /**
      * 從 message_start 事件取得 input_tokens
+     *
+     * @return 輸入 Token 數，缺少時此存取方法回傳 0，原始欄位仍可為 null
      */
     public int getInputTokens() {
         if (isMessageStart() && message != null && message.usage() != null) {
@@ -109,6 +154,8 @@ public record StreamEvent(
 
     /**
      * 從 message_delta 事件取得 output_tokens
+     *
+     * @return 累計輸出 Token 數，缺少時此存取方法回傳 0，原始欄位仍可為 null
      */
     public int getOutputTokens() {
         if (isMessageDelta() && usage != null) {
@@ -119,6 +166,8 @@ public record StreamEvent(
 
     /**
      * 從 message_start 事件取得 model
+     *
+     * @return 模型名稱，缺少時為 null
      */
     public String getModel() {
         if (isMessageStart() && message != null) {
@@ -129,6 +178,8 @@ public record StreamEvent(
 
     /**
      * 從 message_start 事件取得 cache_creation_input_tokens
+     *
+     * @return 建立快取的 Token 數，缺少時此存取方法回傳 0，原始欄位仍可為 null
      */
     public int getCacheCreationTokens() {
         if (isMessageStart() && message != null && message.usage() != null) {
@@ -140,6 +191,8 @@ public record StreamEvent(
 
     /**
      * 從 message_start 事件取得 cache_read_input_tokens
+     *
+     * @return 快取命中的 Token 數，缺少時此存取方法回傳 0，原始欄位仍可為 null
      */
     public int getCacheReadTokens() {
         if (isMessageStart() && message != null && message.usage() != null) {
@@ -151,6 +204,8 @@ public record StreamEvent(
 
     /**
      * 從 message_start 事件取得 message id
+     *
+     * @return 上游訊息識別碼，缺少時為 null
      */
     public String getMessageId() {
         if (isMessageStart() && message != null) {
@@ -161,6 +216,8 @@ public record StreamEvent(
 
     /**
      * 從 message_delta 事件取得 stop_reason
+     *
+     * @return 停止原因，缺少時為 null
      */
     public String getStopReason() {
         if (isMessageDelta() && delta != null) {
@@ -171,6 +228,8 @@ public record StreamEvent(
 
     /**
      * 是否為 error 事件
+     *
+     * @return 上游錯誤事件回傳 true
      */
     public boolean isError() {
         return "error".equals(type);

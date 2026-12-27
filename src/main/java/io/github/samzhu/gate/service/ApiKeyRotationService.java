@@ -33,12 +33,17 @@ public class ApiKeyRotationService {
     private final List<ApiKeyConfig> apiKeys;
     private final AtomicInteger counter = new AtomicInteger(0);
 
+    /**
+     * 依設定順序輪流選取金鑰。空清單允許服務啟動，但無法轉送請求。
+     *
+     * @param properties 上游連線與金鑰設定
+     */
     public ApiKeyRotationService(AnthropicProperties properties) {
         this.apiKeys = properties.keys();
         if (apiKeys == null || apiKeys.isEmpty()) {
-            log.warn("No Anthropic API keys configured. Please configure anthropic.api.keys in application.yaml");
+            log.warn("尚未設定上游金鑰，請檢查 anthropic.api.keys");
         } else {
-            log.info("Loaded {} Anthropic API key(s): {}",
+            log.info("已載入上游金鑰 count={}, aliases={}",
                 apiKeys.size(),
                 apiKeys.stream().map(ApiKeyConfig::alias).toList());
         }
@@ -59,14 +64,18 @@ public class ApiKeyRotationService {
     }
 
     /**
-     * 取得可用的 API Key 數量
+     * 查詢已設定的金鑰數量。
+     *
+     * @return 金鑰清單長度，未設定時回傳 0
      */
     public int getKeyCount() {
         return apiKeys != null ? apiKeys.size() : 0;
     }
 
     /**
-     * 檢查是否有可用的 API Key
+     * 檢查是否已設定上游金鑰。
+     *
+     * @return 至少設定一組金鑰時回傳 {@code true}
      */
     public boolean hasAvailableKeys() {
         return apiKeys != null && !apiKeys.isEmpty();

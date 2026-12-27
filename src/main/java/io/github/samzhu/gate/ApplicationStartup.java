@@ -43,6 +43,13 @@ public class ApplicationStartup {
     private final Optional<BuildProperties> buildProperties;
     private final Optional<GitProperties> gitProperties;
 
+    /**
+     * 從環境讀取啟動資訊。若沒有建置或 Git 中繼資料，日誌以 N/A 表示。
+     *
+     * @param env 生效中的環境設定
+     * @param buildProperties 建置版本與時間
+     * @param gitProperties 提交識別碼與分支
+     */
     public ApplicationStartup(
             Environment env,
             Optional<BuildProperties> buildProperties,
@@ -55,7 +62,7 @@ public class ApplicationStartup {
     /**
      * 初始化應用程式配置驗證
      *
-     * <p>檢查 Profile 配置是否正確，避免衝突的 Profile 同時啟用
+     * <p>檢查明確啟用的環境組合。發現衝突時記錄錯誤，仍繼續啟動。
      */
     @PostConstruct
     public void initApplication() {
@@ -72,6 +79,9 @@ public class ApplicationStartup {
         }
     }
 
+    /**
+     * 收到應用程式就緒事件後，記錄服務位置、執行環境與訊息通道。
+     */
     @EventListener(ApplicationReadyEvent.class)
     public void onApplicationReady() {
         logApplicationStartup();
@@ -143,7 +153,7 @@ public class ApplicationStartup {
             \t  版本：   {}
             \t  建置時間：{}
             \t  Git 分支：{}
-            \t  Git Commit：{}
+            \t  Git 提交：{}
             ----------------------------------------------------------
             \tJVM 資訊：
             \t  Java：   {} ({})
@@ -151,16 +161,16 @@ public class ApplicationStartup {
             \t  處理器數量：{}
             ----------------------------------------------------------
             \t可觀測性：
-            \t  Tracing 取樣率：{}
+            \t  追蹤取樣率：{}
             ----------------------------------------------------------
             \tSpring Cloud Stream：
-            \t  Default Binder：{}
-            \t  usageEvent Binder：{}
-            \t  usageEvent Topic：{}
+            \t  預設繫結器：{}
+            \t  用量事件繫結器：{}
+            \t  用量事件主題：{}
             ----------------------------------------------------------
             \tGCP 配置：
             \t  Pub/Sub 啟用：{}
-            \t  Project ID：{}
+            \t  專案識別碼：{}
             ----------------------------------------------------------""",
             applicationName,
             protocol,
